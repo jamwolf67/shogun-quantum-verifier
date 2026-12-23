@@ -47,29 +47,44 @@ def equivalencia(a, b, ignorar_fase_global=True, tol=1e-8):
     k = np.unravel_index(np.argmax(np.abs(ua)), ua.shape)
     fase = ub[k] / ua[k] if abs(ua[k]) > tol else 1
     fase = fase / abs(fase) if abs(fase) > tol else 1
-    igual_estricto = np.allclose(ua, ub, atol=tol)
-    igual_fase = np.allclose(ua * fase, ub, atol=tol)
+    igual_estricto = np.allclose(ua, ub, rtol=0, atol=tol)
+    igual_fase = np.allclose(ua * fase, ub, rtol=0, atol=tol)
     fid = float(process_fidelity(Operator(qa), Operator(qb)))
     ok = igual_fase if ignorar_fase_global else igual_estricto
     r = {"equivalentes": bool(ok), "fidelidad_proceso": round(fid, 10), "cubits": n,
          "iguales_sin_fase_global": bool(igual_fase), "iguales_exactos": bool(igual_estricto)}
     if igual_fase and not igual_estricto:
         r["fase_global_radianes"] = round(float(np.angle(fase)), 10)
+    r["certificado"] = True
     if not ok:
-        # contraejemplo: estado de la base computacional y, si hace falta, superposición
+        if igual_fase and not ignorar_fase_global:
+            r["contraejemplo"] = {"tipo": "difieren solo en la fase global (invisible en cualquier medición)",
+                                  "fase_global_radianes": round(float(np.angle(fase)), 10)}
+            return r
         for i in range(2 ** n):
             sa, sb = ua[:, i], ub[:, i]
-            if not np.allclose(np.abs(sa), np.abs(sb), atol=1e-6):
+            if not np.allclose(np.abs(sa), np.abs(sb), rtol=0, atol=1e-6):
                 r["contraejemplo"] = {"entrada": "|" + _bits(i, n) + ">", "tipo": "probabilidades distintas al medir",
                                       "salida_a": _resumen(sa, n), "salida_b": _resumen(sb, n)}
                 break
         else:
-            # mismas probabilidades en base: la diferencia es de fase relativa; buscar entrada |+…+>-like
-            plus = Statevector.from_label("+" * n)
-            ha = plus.evolve(Operator(qa)).evolve(Operator(QuantumCircuit(n).compose(_h(n))))
-            hb = plus.evolve(Operator(qb)).evolve(Operator(QuantumCircuit(n).compose(_h(n))))
-            r["contraejemplo"] = {"entrada": "|" + "+" * n + ">", "tipo": "difieren por fase relativa (invisible midiendo en la base 0/1)",
-                                  "salida_a_en_base_X": _resumen(ha.data, n), "salida_b_en_base_X": _resumen(hb.data, n)}
+            ref = None
+            for i in range(2 ** n):
+                k = int(np.argmax(np.abs(ua[:, i])))
+                rel = ub[k, i] / ua[k, i]
+                if ref is None:
+                    ref, i0 = rel, i
+                elif abs(rel / abs(rel) - ref / abs(ref)) > 1e-6:
+                    v = np.zeros(2 ** n, dtype=complex); v[i0] = v[i] = 1 / np.sqrt(2)
+                    oa, ob = ua @ v, ub @ v
+                    r["contraejemplo"] = {
+                        "entrada": f"(|{_bits(i0, n)}> + |{_bits(i, n)}>)/√2",
+                        "tipo": "difieren por fase relativa entre entradas",
+                        "diferencia_fase_radianes": round(float(np.angle((rel / abs(rel)) / (ref / abs(ref)))), 8),
+                        "salida_a": _resumen(oa, n), "salida_b": _resumen(ob, n)}
+                    break
+            else:
+                r["contraejemplo"] = {"tipo": "difieren por fase relativa", "nota": "dentro de una misma entrada"}
     return r
 
 def _h(n):
@@ -84,11 +99,15 @@ def verificar_optimizacion(original, optimizado):
     eq = verificar(original, optimizado)
     ra, rb = recursos(original), recursos(optimizado)
     def mejora(c): return round(100 * (ra[c] - rb[c]) / ra[c], 2) if ra[c] else 0.0
-    return {"valida": eq["equivalentes"], "equivalencia": eq, "recursos_original": ra, "recursos_optimizado": rb,
+    cert = eq.get("certificado", True)
+    return {"valida": bool(eq["equivalentes"] and cert), "certificada": cert,
+            "estado": ("válida (prueba exacta)" if eq["equivalentes"] and cert else
+                       "sin diferencias detectadas, NO certificada" if eq["equivalentes"] else "NO válida"),
+            "equivalencia": eq, "recursos_original": ra, "recursos_optimizado": rb,
             "mejora_pct": {c: mejora(c) for c in ("puertas", "puertas_2_cubits", "puertas_T", "profundidad")}}
 
 
-def equivalencia_muestreo(a, b, muestras=8, semilla=631, tol=1e-7):
+def equivalencia_muestreo(a, b, muestras=8, semilla=631, tol=1e-7, ignorar_fase_global=True):
     """Para circuitos grandes (hasta 22 cúbits): aplica ambos circuitos a estados aleatorios
     (de Haar en cada cúbit, con entrelazado previo) y compara salidas salvo fase global.
     No es una prueba matemática: si dice 'distintos' es seguro (con contraejemplo);
@@ -107,118 +126,257 @@ def equivalencia_muestreo(a, b, muestras=8, semilla=631, tol=1e-7):
         sb = Statevector(prep).evolve(qb).data
         sol = np.vdot(sa, sb)
         if abs(abs(sol) - 1) > tol:
-            return {"equivalentes": False, "metodo": "muestreo", "cubits": n, "muestras_usadas": k + 1,
+            return {"equivalentes": False, "metodo": "muestreo", "certificado": True, "cubits": n, "muestras_usadas": k + 1,
                     "solapamiento": round(float(abs(sol)), 10),
                     "contraejemplo": {"tipo": "estado de entrada aleatorio", "semilla_preparacion": int(semilla), "indice_muestra": k}}
         fases.append(np.angle(sol))
     if np.ptp(np.unwrap(fases)) > 1e-6:
-        return {"equivalentes": False, "metodo": "muestreo", "cubits": n, "motivo": "la fase cambia según la entrada (fase relativa)"}
-    return {"equivalentes": True, "metodo": "muestreo", "cubits": n, "muestras": muestras,
+        return {"equivalentes": False, "metodo": "muestreo", "cubits": n, "certificado": True,
+                "motivo": "la fase cambia según la entrada (fase relativa)"}
+    if not ignorar_fase_global and abs(np.angle(np.exp(1j * fases[0]))) > 1e-6:
+        return {"equivalentes": False, "metodo": "muestreo", "cubits": n, "certificado": True,
+                "contraejemplo": {"tipo": "difieren solo en la fase global", "fase_global_radianes": round(float(fases[0]), 8)}}
+    return {"equivalentes": True, "certificado": False, "estado": "sin diferencias detectadas (no es una prueba)",
+            "metodo": "muestreo", "cubits": n, "muestras": muestras,
             "fase_global_radianes": round(float(fases[0]), 8),
-            "nota": "Comprobación estadística, no prueba exacta. Para hasta 10 cúbits usar la exacta."}
+            "nota": "Comprobación estadística con estados aleatorios, no prueba exacta."}
 
 
-# ---- v0.3: modo reversible (clásico + fases), cientos de cúbits ----
+# ---- v0.3.1: modo reversible (clásico + fases), cientos de cúbits ----
+from qiskit.circuit.library import (XGate, CXGate, CCXGate, C3XGate, C4XGate, MCXGate, SwapGate, CSwapGate,
+                                    ZGate, SGate, SdgGate, TGate, TdgGate, PhaseGate, U1Gate, RZGate,
+                                    CZGate, CCZGate, CPhaseGate, CU1Gate, CRZGate, IGate, MCPhaseGate)
+from qiskit.circuit import Barrier, Delay
+
 MAX_QUBITS_REVERSIBLE = 2000
-_DIAG1 = {"z": np.pi, "s": np.pi / 2, "sdg": -np.pi / 2, "t": np.pi / 4, "tdg": -np.pi / 4}
+MAX_QUBITS_EXHAUSTIVO = 20   # 2^20 ≈ 1 millón de entradas: prueba exacta
+_DIAG1 = {ZGate: np.pi, SGate: np.pi / 2, SdgGate: -np.pi / 2, TGate: np.pi / 4, TdgGate: -np.pi / 4}
+_XLIKE = (XGate, CXGate, CCXGate, C3XGate, C4XGate, MCXGate)
+_PHASE_CTRL = (CZGate, CCZGate)
+_PHASE_PARAM_CTRL = (CPhaseGate, CU1Gate, MCPhaseGate)
+_NEUTRAL = (Barrier, Delay, IGate)
+_ADMITIDAS = _XLIKE + (SwapGate, CSwapGate, PhaseGate, U1Gate, RZGate, CRZGate) + _PHASE_CTRL + _PHASE_PARAM_CTRL + _NEUTRAL + tuple(_DIAG1)
+
+
+_MAX_CUBITS_PUERTA_PROPIA = 10
+_tablas = {}
+
+def _tabla_monomial(op):
+    """Para una puerta propia pequeña, calcula su matriz real y comprueba si solo permuta estados
+    de la base y añade fases. Devuelve (destino, fase) por índice local, o None si no lo es."""
+    if op.num_qubits > _MAX_CUBITS_PUERTA_PROPIA or getattr(op, "definition", None) is None and not hasattr(op, "to_matrix"):
+        return None
+    clave = (op.name, op.num_qubits, tuple(str(x) for x in op.params), id(getattr(op, "definition", None)))
+    if clave in _tablas:
+        return _tablas[clave]
+    try:
+        U = Operator(op).data
+    except Exception:
+        _tablas[clave] = None; return None
+    dim = U.shape[0]; dest = np.empty(dim, dtype=np.int64); fas = np.empty(dim)
+    for k in range(dim):
+        col = U[:, k]; nz = np.where(np.abs(col) > 1e-9)[0]
+        if len(nz) != 1 or abs(abs(col[nz[0]]) - 1) > 1e-9:
+            _tablas[clave] = None; return None
+        dest[k] = nz[0]; fas[k] = np.angle(col[nz[0]])
+    inv = np.empty(dim, dtype=np.int64); inv[dest] = np.arange(dim)
+    _tablas[clave] = (dest, fas, inv)
+    return _tablas[clave]
+
 
 def _es_reversible(qc):
-    """True si el circuito solo usa operaciones clásicas reversibles y fases diagonales."""
+    """True si el circuito solo usa puertas estándar clásicas reversibles y fases diagonales.
+    Se reconocen por su tipo real de Qiskit, no por el nombre (una puerta propia llamada «cx» no cuenta)."""
     for ins in qc.data:
-        n = ins.operation.name
-        if n in ("barrier", "id", "delay") or n in _DIAG1 or n.startswith("mcx") or n in (
-            "x", "cx", "ccx", "swap", "cswap", "p", "u1", "rz", "cz", "ccz", "cp", "cu1", "crz"):
+        op = ins.operation
+        if not isinstance(op, _ADMITIDAS):
+            if _tabla_monomial(op) is None:
+                return False
             continue
-        return False
+        if isinstance(op, MCXGate) and op.num_ctrl_qubits != op.num_qubits - 1:
+            return False   # variantes con cúbits auxiliares: no admitidas
     return True
 
+
+def _aplicar(op, qs, b, fase, inversa=False):
+    """Aplica una puerta reversible/diagonal a la matriz de bits b (muestras x n) y al vector de fases."""
+    sgn = -1.0 if inversa else 1.0
+    if isinstance(op, _NEUTRAL):
+        return
+    cs = getattr(op, "ctrl_state", None)
+    nc = getattr(op, "num_ctrl_qubits", 0)
+
+    def ctrl(cq):
+        m = np.ones(b.shape[0], dtype=bool)
+        for k, c in enumerate(cq):
+            want = 1 if cs is None else (cs >> k) & 1
+            m &= b[:, c] == want
+        return m
+    prm = [float(x) for x in op.params] if op.params else []
+    I = lambda *c: isinstance(op, c)
+    if I(XGate):
+        b[:, qs[0]] ^= 1
+    elif I(*_XLIKE):
+        m = ctrl(qs[:-1]); b[m, qs[-1]] ^= 1
+    elif I(CSwapGate):
+        m = ctrl(qs[:1]); tmp = b[m][:, [qs[2], qs[1]]]; b[np.ix_(m, [qs[1], qs[2]])] = tmp
+    elif I(SwapGate):
+        b[:, [qs[0], qs[1]]] = b[:, [qs[1], qs[0]]]
+    elif I(*_DIAG1):
+        fase += sgn * next(v for c, v in _DIAG1.items() if isinstance(op, c)) * b[:, qs[0]]
+    elif I(PhaseGate, U1Gate):
+        fase += sgn * prm[0] * b[:, qs[0]]
+    elif I(RZGate):
+        fase += sgn * prm[0] * (b[:, qs[0]] - 0.5)
+    elif I(*_PHASE_CTRL):
+        fase += sgn * np.pi * ctrl(qs[:-1]) * b[:, qs[-1]]
+    elif I(*_PHASE_PARAM_CTRL):
+        fase += sgn * prm[0] * ctrl(qs[:-1]) * b[:, qs[-1]]
+    elif I(CRZGate):
+        fase += sgn * prm[0] * ctrl(qs[:1]) * (b[:, qs[1]] - 0.5)
+    else:
+        tab = _tabla_monomial(op)
+        if tab is None:
+            raise ValueError(f"puerta no admitida en modo reversible: {op.name}")
+        dest, fas, inv = tab
+        loc = np.zeros(b.shape[0], dtype=np.int64)
+        for j, qq in enumerate(qs):
+            loc |= b[:, qq].astype(np.int64) << j
+        if inversa:
+            nuevo = inv[loc]; fase -= fas[nuevo]
+        else:
+            nuevo = dest[loc]; fase += fas[loc]
+        for j, qq in enumerate(qs):
+            b[:, qq] = (nuevo >> j) & 1
+
+
 def _simular_reversible(qc, bits):
-    """bits: matriz (muestras, n) de 0/1. Devuelve (bits_salida, fase) aplicando el circuito
-    a cada estado de la base. Válido para circuitos reversibles con fases diagonales."""
+    """Aplica el circuito a cada estado de la base. Devuelve (bits_salida, fase)."""
     b = bits.copy().astype(np.uint8)
     fase = np.full(b.shape[0], float(qc.global_phase))
     idx = {q: i for i, q in enumerate(qc.qubits)}
     for ins in qc.data:
-        op, qs = ins.operation, [idx[q] for q in ins.qubits]
-        n = op.name
-        prm = [float(x) for x in op.params] if op.params else []
-        if n in ("barrier", "id", "delay"):
-            continue
-        cs = getattr(op, "ctrl_state", None)
-        def ctrl(cq):
-            m = np.ones(b.shape[0], dtype=bool)
-            for k, c in enumerate(cq):
-                want = 1 if cs is None else (cs >> k) & 1
-                m &= b[:, c] == want
-            return m
-        if n == "x": b[:, qs[0]] ^= 1
-        elif n == "cx" or n == "ccx" or n.startswith("mcx"):
-            m = ctrl(qs[:-1]); b[m, qs[-1]] ^= 1
-        elif n == "swap": b[:, [qs[0], qs[1]]] = b[:, [qs[1], qs[0]]]
-        elif n == "cswap":
-            m = ctrl(qs[:1]); t = b[m][:, [qs[2], qs[1]]]; b[np.ix_(m, [qs[1], qs[2]])] = t
-        elif n in _DIAG1: fase += _DIAG1[n] * b[:, qs[0]]
-        elif n in ("p", "u1"): fase += prm[0] * b[:, qs[0]]
-        elif n == "rz": fase += prm[0] * (b[:, qs[0]] - 0.5)
-        elif n in ("cz", "ccz"): fase += np.pi * ctrl(qs[:-1]) * b[:, qs[-1]]
-        elif n in ("cp", "cu1"): fase += prm[0] * ctrl(qs[:-1]) * b[:, qs[-1]]
-        elif n == "crz": fase += prm[0] * ctrl(qs[:1]) * (b[:, qs[1]] - 0.5)
-        else: raise ValueError(f"puerta no admitida en modo reversible: {n}")
+        _aplicar(ins.operation, [idx[q] for q in ins.qubits], b, fase)
     return b, fase
 
-def equivalencia_reversible(a, b, muestras=512, semilla=631, tol=1e-7):
-    """Verificación para circuitos reversibles con fases (sumadores, aritmética, oráculos):
-    hasta 2000 cúbits. Exhaustiva (prueba exacta) hasta 16 cúbits; por encima, entradas aleatorias.
-    Comprueba la salida bit a bit y la fase relativa de cada entrada."""
+
+def _invertir_prefijo(qc, k, estados):
+    """Ejecuta al revés las k primeras puertas: da las entradas que llegan a 'estados' justo antes de la puerta k."""
+    b = estados.copy().astype(np.uint8)
+    fase = np.zeros(b.shape[0])
+    idx = {q: i for i, q in enumerate(qc.qubits)}
+    for ins in reversed(qc.data[:k]):
+        _aplicar(ins.operation, [idx[q] for q in ins.qubits], b, fase, inversa=True)
+    return b
+
+
+def _entradas_dirigidas(qc, n, rng, por_puerta=3):
+    """Para cada puerta con controles, fabrica entradas que la ACTIVAN en ese circuito:
+    fija sus controles al valor que la dispara (resto al azar) y recorre el circuito hacia atrás."""
+    idx = {q: i for i, q in enumerate(qc.qubits)}
+    lotes = []
+    for k, ins in enumerate(qc.data):
+        op = ins.operation
+        nc = getattr(op, "num_ctrl_qubits", 0)
+        qs = [idx[q] for q in ins.qubits]
+        if isinstance(op, (CZGate, CCZGate, CPhaseGate, CU1Gate, MCPhaseGate)):
+            cq = qs          # en fases controladas, todos los cúbits actúan como control
+        elif nc:
+            cq = qs[:nc]
+        else:
+            continue
+        cs = getattr(op, "ctrl_state", None)
+        est = rng.integers(0, 2, size=(por_puerta, n), dtype=np.uint8)
+        for j, c in enumerate(cq):
+            est[:, c] = 1 if (cs is None or j >= nc) else (cs >> j) & 1
+        lotes.append(_invertir_prefijo(qc, k, est))
+    return np.concatenate(lotes) if lotes else np.zeros((0, n), dtype=np.uint8)
+
+
+def equivalencia_reversible(a, b, muestras=512, semilla=631, tol=1e-7, ignorar_fase_global=True):
+    """Verificación para circuitos reversibles con fases (sumadores, aritmética, oráculos), hasta 2000 cúbits.
+    - Hasta 20 cúbits: exhaustiva (todas las entradas) → prueba exacta, 'certificado': True.
+    - Más de 20: entradas aleatorias + entradas dirigidas que activan cada puerta controlada de ambos
+      circuitos. Si encuentra una diferencia es seguro; si no, el estado es «sin diferencias detectadas»
+      y 'certificado': False (no es una prueba)."""
     qa, qb = cargar(a, MAX_QUBITS_REVERSIBLE), cargar(b, MAX_QUBITS_REVERSIBLE)
     n = qa.num_qubits
     if n != qb.num_qubits:
-        return {"equivalentes": False, "metodo": "reversible", "motivo": f"distinto número de cúbits ({n} frente a {qb.num_qubits})"}
+        return {"equivalentes": False, "certificado": True, "metodo": "reversible",
+                "motivo": f"distinto número de cúbits ({n} frente a {qb.num_qubits})"}
     if not (_es_reversible(qa) and _es_reversible(qb)):
         raise ValueError("algún circuito usa puertas no reversibles (p. ej. H): usa verify_equivalence")
-    if n <= 16:
-        ent = ((np.arange(2 ** n)[:, None] >> np.arange(n)) & 1).astype(np.uint8); exhaustivo = True
+
+    def etiqueta(v): return "|" + "".join(str(int(x)) for x in v[::-1]) + ">"
+    exhaustivo = n <= MAX_QUBITS_EXHAUSTIVO
+    if exhaustivo:
+        bloques = []
+        for ini in range(0, 2 ** n, 1 << 16):
+            r = np.arange(ini, min(ini + (1 << 16), 2 ** n))
+            bloques.append(((r[:, None] >> np.arange(n)) & 1).astype(np.uint8))
     else:
         rng = np.random.default_rng(semilla)
-        ent = rng.integers(0, 2, size=(muestras, n), dtype=np.uint8)
-        ent[0] = 0; ent[1] = 1; exhaustivo = False
-    oa, fa = _simular_reversible(qa, ent)
-    ob, fb = _simular_reversible(qb, ent)
-    def etiqueta(v): return "|" + "".join(str(int(x)) for x in v[::-1]) + ">"
-    malas = np.where((oa != ob).any(axis=1))[0]
-    if len(malas):
-        k = malas[0]
-        return {"equivalentes": False, "metodo": "reversible", "cubits": n, "exhaustivo": exhaustivo,
-                "entradas_probadas": int(len(ent)), "entradas_que_fallan": int(len(malas)),
-                "contraejemplo": {"entrada": etiqueta(ent[k]), "tipo": "salida distinta",
-                                  "salida_a": etiqueta(oa[k]), "salida_b": etiqueta(ob[k])}}
-    d = np.angle(np.exp(1j * (fb - fa)))
-    dif = np.abs(np.angle(np.exp(1j * (d - d[0]))))
-    if (dif > tol).any():
-        k = int(np.argmax(dif > tol))
-        return {"equivalentes": False, "metodo": "reversible", "cubits": n, "exhaustivo": exhaustivo,
-                "entradas_probadas": int(len(ent)),
-                "contraejemplo": {"entrada": etiqueta(ent[k]), "tipo": "misma salida pero distinta fase relativa",
-                                  "diferencia_fase_radianes": round(float(d[k] - d[0]), 8)}}
-    return {"equivalentes": True, "metodo": "reversible", "cubits": n, "exhaustivo": exhaustivo,
-            "entradas_probadas": int(len(ent)), "fase_global_radianes": round(float(d[0]), 8),
-            "nota": "Prueba exacta (todas las entradas)." if exhaustivo else "Comprobación con entradas aleatorias: si dice «distintos» es seguro."}
+        ale = rng.integers(0, 2, size=(muestras, n), dtype=np.uint8); ale[0] = 0; ale[1] = 1
+        bloques = [ale, _entradas_dirigidas(qa, n, rng), _entradas_dirigidas(qb, n, rng)]
+    total = 0; ref = None; malas = 0; primera = None
+    for ent in bloques:
+        if len(ent) == 0:
+            continue
+        total += len(ent)
+        oa, fa = _simular_reversible(qa, ent)
+        ob, fb = _simular_reversible(qb, ent)
+        dif = np.where((oa != ob).any(axis=1))[0]
+        if len(dif):
+            malas += len(dif)
+            if primera is None:
+                k = dif[0]
+                primera = {"entrada": etiqueta(ent[k]), "tipo": "salida distinta",
+                           "salida_a": etiqueta(oa[k]), "salida_b": etiqueta(ob[k])}
+            continue
+        d = np.angle(np.exp(1j * (fb - fa)))
+        if ref is None:
+            ref = d[0]
+        desv = np.abs(np.angle(np.exp(1j * (d - ref))))
+        if primera is None and (desv > tol).any():
+            k = int(np.argmax(desv > tol))
+            primera = {"entrada": etiqueta(ent[k]), "tipo": "misma salida pero distinta fase relativa",
+                       "diferencia_fase_radianes": round(float(d[k] - ref), 8)}
+    base = {"metodo": "reversible", "cubits": n, "exhaustivo": exhaustivo, "entradas_probadas": int(total)}
+    if primera is not None:
+        out = {"equivalentes": False, "certificado": True, **base, "contraejemplo": primera}
+        if malas:
+            out["entradas_que_fallan"] = int(malas)
+        return out
+    if not ignorar_fase_global and abs(np.angle(np.exp(1j * ref))) > tol:
+        return {"equivalentes": False, "certificado": True, **base,
+                "contraejemplo": {"tipo": "difieren solo en la fase global (invisible en cualquier medición)",
+                                  "fase_global_radianes": round(float(ref), 8)}}
+    if exhaustivo:
+        return {"equivalentes": True, "certificado": True, "estado": "equivalentes (prueba exacta: todas las entradas)",
+                **base, "fase_global_radianes": round(float(ref), 8)}
+    return {"equivalentes": True, "certificado": False,
+            "estado": "sin diferencias detectadas (no es una prueba)", **base,
+            "fase_global_radianes": round(float(ref), 8),
+            "nota": "Entradas aleatorias más entradas dirigidas que activan cada puerta controlada. "
+                    "Una diferencia encontrada es segura; su ausencia no demuestra la equivalencia."}
+
 
 def verificar(a, b, ignorar_fase_global=True):
-    """Elige método: exacto hasta 10 cúbits; reversible (clásico+fases) hasta 2000; muestreo hasta 22."""
+    """Elige método: exacto hasta 10 cúbits; reversible (clásico+fases) hasta 2000 (prueba exacta hasta 20);
+    muestreo hasta 22 para circuitos generales. Mira siempre el campo 'certificado' del resultado."""
     qa, qb = cargar(a, MAX_QUBITS_REVERSIBLE), cargar(b, MAX_QUBITS_REVERSIBLE)
     n = max(qa.num_qubits, qb.num_qubits)
     if n <= MAX_QUBITS:
         r = equivalencia(a, b, ignorar_fase_global); r["metodo"] = "exacto"; return r
     if _es_reversible(qa) and _es_reversible(qb):
-        return equivalencia_reversible(a, b)
+        return equivalencia_reversible(a, b, ignorar_fase_global=ignorar_fase_global)
     if n > MAX_QUBITS_MUESTREO:
         raise ValueError(f"{n} cúbits: para circuitos no reversibles el máximo es {MAX_QUBITS_MUESTREO}")
-    return equivalencia_muestreo(a, b)
+    return equivalencia_muestreo(a, b, ignorar_fase_global=ignorar_fase_global)
 
 
 # ---- English API ----
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 def verify_equivalence(circuit_a, circuit_b, ignore_global_phase=True):
     return verificar(circuit_a, circuit_b, ignore_global_phase)

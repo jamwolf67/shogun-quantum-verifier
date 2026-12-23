@@ -107,3 +107,51 @@ def test_ibm_transpiled_bell_real_hardware():
     # Circuito real transpilado por IBM para ibm_kingston (F4, 6-dic-2026)
     r = verify_equivalence(F4, q(2, "h q[0];\ncx q[0],q[1];"))
     assert r["equivalentes"] and not r["iguales_exactos"]
+
+
+# ---- v0.3.1: casos de la auditoría de GPT (23-dic-2026) como pruebas fijas ----
+from qiskit import qasm2 as _q2
+def q3(n, body): return 'OPENQASM 3.0;\ninclude "stdgates.inc";\n' + f"qubit[{n}] q;\n" + body
+
+def _adversarial(n):
+    # X en controles pares, MCX con todos los demás como control, mismos X: solo se activa con 0101...
+    xs = "".join(f"x q[{i}];\n" for i in range(0, n - 2, 2))
+    ctr = ",".join(f"q[{i}]" for i in range(n - 1))
+    return q3(n, xs + f"ctrl({n-1}) @ x {ctr},q[{n-1}];\n" + xs)
+
+def test_gpt_strict_global_phase_11_qubits():
+    a, b = q(11, ""), q(11, "x q[0];\nz q[0];\nx q[0];\nz q[0];")
+    assert not verify_equivalence(a, b, ignore_global_phase=False)["equivalentes"]
+    r = verify_equivalence(a, b)
+    assert r["equivalentes"] and r["certificado"]
+
+def test_strict_global_phase_reversible_above_exhaustive():
+    a, b = q(25, ""), q(25, "x q[3];\nz q[3];\nx q[3];\nz q[3];")
+    assert not verify_equivalence(a, b, ignore_global_phase=False)["equivalentes"]
+
+def test_strict_global_phase_general_sampling_with_h():
+    a = q(12, "h q[0];\nh q[0];"); b = q(12, "h q[0];\nx q[0];\nz q[0];\nx q[0];\nz q[0];\nh q[0];")
+    assert verify_equivalence(a, b)["metodo"] == "muestreo"
+    assert not verify_equivalence(a, b, ignore_global_phase=False)["equivalentes"]
+
+def test_gpt_rare_difference_17_qubits_is_caught_exactly():
+    r = verify_equivalence(q3(17, ""), _adversarial(17))
+    assert not r["equivalentes"] and r["exhaustivo"] and r["entradas_que_fallan"] == 2
+
+def test_rare_difference_30_qubits_caught_by_targeted_inputs():
+    assert not verify_equivalence(q3(30, ""), _adversarial(30))["equivalentes"]
+
+def test_no_false_certificate_above_exhaustive():
+    r = verify_equivalence(_adversarial(30), _adversarial(30))
+    assert r["equivalentes"] and r["certificado"] is False and "no es una prueba" in r["estado"]
+    o = verify_optimization(_adversarial(30), _adversarial(30))
+    assert o["valida"] is False and o["certificada"] is False
+
+def test_custom_gate_accepted_by_real_matrix():
+    qc = QuantumCircuit(5); qc.mcx([0, 1, 2, 3], 4)        # Qiskit lo exporta como puerta propia con H dentro
+    r = verify_equivalence(_q2.dumps(qc), q3(5, "ctrl(4) @ x q[0],q[1],q[2],q[3],q[4];"))
+    assert r["equivalentes"] and r["certificado"]
+
+def test_phase_counterexample_p_theta_vs_minus_theta():
+    r = verify_equivalence(q(1, "p(0.7) q[0];"), q(1, "p(-0.7) q[0];"))
+    assert not r["equivalentes"] and "fase" in r["contraejemplo"]["tipo"]
