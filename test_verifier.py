@@ -167,8 +167,7 @@ def _rz_circ(n, ang, h=False):
 
 def test_rounding_noise_exact_not_certified():
     r = verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.3 + 2e-7))
-    assert r["equivalentes"] is True and r["certificado"] is False
-    assert "redondeo" in r["estado"]
+    assert r["veredicto"] == "inconcluso" and r["equivalentes"] is None and r["certificado"] is False
 
 def test_real_small_difference_still_caught_exact():
     r = verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.31))
@@ -176,7 +175,7 @@ def test_real_small_difference_still_caught_exact():
 
 def test_rounding_noise_sampling_not_certified():
     r = verify_equivalence(_rz_circ(12, 0.3, h=True), _rz_circ(12, 0.3 + 2e-7, h=True))
-    assert r["metodo"] == "muestreo" and r["equivalentes"] is True and r["certificado"] is False
+    assert r["metodo"] == "muestreo" and r["veredicto"] == "inconcluso" and r["certificado"] is False
 
 def test_real_difference_caught_sampling():
     r = verify_equivalence(_rz_circ(12, 0.3, h=True), _rz_circ(12, 0.35, h=True))
@@ -191,3 +190,66 @@ def test_mid_circuit_measure_rejected():
     s = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\ncreg c[2];\nh q[0];\nmeasure q[0] -> c[0];\ncx q[0],q[1];\n'
     with pytest.raises(ValueError, match="no unitarias"):
         verify_equivalence(s, s)
+
+
+# ---- v0.4.1: GPT audit of 0.4.0 (grey zone is inconclusive, never "rounding") ----
+def _rz_vs_id(n, th, h=False, rev=False):
+    head = f'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[{n}];\n'
+    pre = "".join(f"h q[{i}];\n" for i in range(n)) if h else ""
+    pre += "cx q[0],q[1];\n"
+    a = head + pre
+    b = head + pre + f"rz({th!r}) q[0];\n"
+    return a, b
+
+@pytest.mark.parametrize("n,h", [(3, False), (12, True), (25, False)])
+@pytest.mark.parametrize("th", [1e-5, 5e-5])
+def test_intentional_small_rz_is_inconclusive_all_modes(n, h, th):
+    a, b = _rz_vs_id(n, th, h)
+    r = verify_equivalence(a, b)
+    assert r["veredicto"] == "inconcluso" and r["equivalentes"] is None and r["certificado"] is False
+    assert "advertencia" in r and "redondeo" not in r["estado"]
+
+@pytest.mark.parametrize("n,h", [(3, False), (12, True), (25, False)])
+def test_rz_above_threshold_is_distinct_all_modes(n, h):
+    a, b = _rz_vs_id(n, 3e-3, h)
+    r = verify_equivalence(a, b)
+    assert r["veredicto"] == "distintos" and r["certificado"] is True
+
+def _gphase(n, ph, h=False):
+    head = f'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[{n}] q;\n'
+    pre = "".join(f"h q[{i}];\n" for i in range(n)) if h else ""
+    return head + pre, head + pre + f"gphase({ph!r});\n"
+
+@pytest.mark.parametrize("n,h", [(3, False), (12, True), (25, False)])
+def test_small_global_phase_strict_consistent_all_modes(n, h):
+    a, b = _gphase(n, 5e-5, h)
+    assert verify_equivalence(a, b, ignore_global_phase=False)["veredicto"] == "inconcluso"
+    assert verify_equivalence(a, b)["veredicto"] in ("equivalentes", "inconcluso")
+    a, b = _gphase(n, 0.01, h)
+    assert verify_equivalence(a, b, ignore_global_phase=False)["veredicto"] == "distintos"
+
+def test_tol_parameter():
+    r = verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.3 + 2e-7), tol=1e-6)
+    assert r["veredicto"] == "equivalentes"
+    with pytest.raises(ValueError):
+        verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.3), tol=1e-3)
+
+def test_reset_inside_custom_gate_rejected():
+    s = 'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\nreset q[0];\ncx q[0],q[1];\n'
+    from qiskit import qasm3
+    from qiskit import QuantumCircuit
+    inner = QuantumCircuit(2); inner.h(0); inner.reset(0)
+    outer = QuantumCircuit(2); outer.append(inner.to_instruction(label="mi_puerta"), [0, 1])
+    from shogun_quantum_verifier import _no_unitarias
+    assert "reset" in _no_unitarias(outer)
+    with pytest.raises(ValueError, match="no unitarias"):
+        verify_equivalence(s, s)
+
+def test_free_parameters_rejected():
+    s = 'OPENQASM 3.0;\ninclude "stdgates.inc";\ninput float theta;\nqubit[1] q;\nrz(theta) q[0];\n'
+    with pytest.raises(ValueError):
+        verify_equivalence(s, s)
+
+def test_verdict_field_present():
+    r = verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.3))
+    assert r["veredicto"] == "equivalentes"

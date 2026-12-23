@@ -6,7 +6,7 @@ mcp = MCPServer("shogun-verificador-cuantico")
 
 @mcp.tool()
 def verificar_equivalencia(circuito_a: str, circuito_b: str, ignorar_fase_global: bool = True) -> dict:
-    """Comprueba si dos circuitos OpenQASM (2 o 3) son equivalentes: exacto hasta 10 cúbits, por muestreo hasta 22. Si no lo son, devuelve un contraejemplo."""
+    """Comprueba si dos circuitos OpenQASM (2 o 3) son equivalentes: exacto hasta 10 cúbits, reversibles hasta 2000 (prueba exacta hasta 20), por muestreo hasta 22. Lee 'veredicto' (equivalentes / distintos / inconcluso) y 'certificado'. Si son distintos, devuelve un contraejemplo."""
     return V.verificar(circuito_a, circuito_b, ignorar_fase_global)
 
 @mcp.tool()
