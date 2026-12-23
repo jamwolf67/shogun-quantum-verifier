@@ -4,7 +4,7 @@
 
 When an AI (or a person) generates or "optimizes" a quantum circuit, someone else should check that it still does the same thing. This tool answers one question — *do these two circuits implement the same operation?* — and, when they don't, it shows **where** they differ.
 
-> Status: **prototype v0.2** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
+> Status: **prototype v0.3** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
 
 ## What it does
 
@@ -16,7 +16,8 @@ When an AI (or a person) generates or "optimizes" a quantum circuit, someone els
 
 **Methods and limits**
 - Up to **10 qubits**: exact check (full unitary comparison, with/without global phase).
-- **11–22 qubits**: randomized check — both circuits are applied to random entangled input states. A *"not equivalent"* answer is certain (with counterexample); an *"equivalent"* answer is statistical, and the result says so (`"metodo": "muestreo"`).
+- **Reversible circuits with phases** (adders, arithmetic, oracles; gates X, CX, CCX, MCX, SWAP, CSWAP, Z, S, T, P, RZ, CZ, CCZ, CP, CRZ): **up to 2000 qubits**, by tracking every input bit and its phase. Exhaustive (exact proof) up to 16 qubits; above that, 512 random inputs. Cross-checked against the exact method on hundreds of random circuits. Example: a 1,002-qubit ripple-carry adder (3,001 gates) is checked in under a second, and one extra CX is caught.
+- **11–22 qubits (general circuits)**: randomized check — both circuits are applied to random entangled input states. A *"not equivalent"* answer is certain (with counterexample); an *"equivalent"* answer is statistical, and the result says so (`"metodo": "muestreo"`).
 - Final measurements are ignored; mid-circuit measurements are not supported yet.
 
 ## Install
@@ -26,6 +27,10 @@ pip install "git+https://github.com/jamwolf67/shogun-quantum-verifier"
 # with the MCP server for AI agents:
 pip install "shogun-quantum-verifier[mcp] @ git+https://github.com/jamwolf67/shogun-quantum-verifier"
 ```
+
+## Real-world check
+
+The Bell circuit that IBM’s transpiler produced for the real `ibm_kingston` processor (rz, sx, cz, with physical qubits, barrier and measurements) is verified equivalent to the textbook H + CX circuit, up to a global phase of 3π/4.
 
 ## Example
 
@@ -57,7 +62,7 @@ SHŌGUN QUANTUM AI is a learning lab run by one person with no technical backgro
 
 ### En español
 
-Verificador independiente de circuitos cuánticos: comprueba si dos circuitos hacen lo mismo y, si no, enseña el caso concreto en el que fallan. Exacto hasta 10 cúbits; por muestreo hasta 22. Los resultados del verificador están en español (`equivalentes`, `contraejemplo`, `metodo`…). Guía gratuita de IA y cuántica para gente de a pie: <https://shogun-quantum-ai.netlify.app/>
+Verificador independiente de circuitos cuánticos: comprueba si dos circuitos hacen lo mismo y, si no, enseña el caso concreto en el que fallan. Exacto hasta 10 cúbits; circuitos reversibles con fases (sumadores, aritmética) hasta 2000 cúbits; circuitos generales por muestreo hasta 22. Los resultados del verificador están en español (`equivalentes`, `contraejemplo`, `metodo`…). Guía gratuita de IA y cuántica para gente de a pie: <https://shogun-quantum-ai.netlify.app/>
 
 ## License
 

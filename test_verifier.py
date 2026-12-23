@@ -37,6 +37,73 @@ def test_large_circuit_sampling():
 
 def test_limits():
     with pytest.raises(ValueError):
-        verify_equivalence(q(23, ""), q(23, ""))
+        verify_equivalence(q(23, "h q[0];"), q(23, "h q[0];"))   # no reversible: maximo 22
+    with pytest.raises(ValueError):
+        verify_equivalence(q(2001, ""), q(2001, ""))
     with pytest.raises(ValueError):
         verify_equivalence("not qasm", q(1, ""))
+
+
+# ---- v0.3: modo reversible ----
+import random
+import numpy as np
+from qiskit import QuantumCircuit, qasm2, transpile
+from qiskit.circuit.library import CDKMRippleCarryAdder
+from shogun_quantum_verifier import equivalencia, equivalencia_reversible
+
+def _flat_adder(bits):
+    add = transpile(CDKMRippleCarryAdder(bits, kind="full"), basis_gates=["x", "cx", "ccx"], optimization_level=0)
+    f = QuantumCircuit(add.num_qubits); f.compose(add, inplace=True)
+    return qasm2.dumps(f).split("\n")
+
+def test_reversible_matches_exact_on_random_circuits():
+    rng = random.Random(631)
+    def rnd(n, m):
+        qc = QuantumCircuit(n)
+        for _ in range(m):
+            a, b, c = rng.sample(range(n), 3)
+            g = rng.choice(["x", "t", "s", "z", "cx", "cz", "swap", "ccx", "ccz", "cswap", "cp", "rz"])
+            if g in ("x", "t", "s", "z"): getattr(qc, g)(a)
+            elif g == "rz": qc.rz(0.7, a)
+            elif g == "cp": qc.cp(0.5, a, b)
+            elif g in ("cx", "cz", "swap"): getattr(qc, g)(a, b)
+            else: getattr(qc, g)(a, b, c)
+        return qc
+    for _ in range(60):
+        n = rng.randint(3, 6); a = rnd(n, rng.randint(3, 20)); b = a.copy()
+        if rng.random() < 0.6:
+            if rng.random() < 0.5: b.t(rng.randrange(n))
+            else: b.cx(*rng.sample(range(n), 2))
+        sa, sb = qasm2.dumps(a), qasm2.dumps(b)
+        assert equivalencia(sa, sb)["equivalentes"] == equivalencia_reversible(sa, sb)["equivalentes"]
+
+def test_adder_102_qubits():
+    L = _flat_adder(50); base = "\n".join(L); m = len(L) // 2
+    ok = verify_equivalence(base, "\n".join(L[:m] + ["x q[7];", "x q[7];", "t q[3];", "tdg q[3];"] + L[m:]))
+    assert ok["equivalentes"] and ok["metodo"] == "reversible" and ok["cubits"] == 102
+    assert not verify_equivalence(base, "\n".join(L[:m] + ["cx q[3],q[90];"] + L[m:]))["equivalentes"]
+    r = verify_equivalence(base, "\n".join(L[:m] + ["t q[11];"] + L[m:]))
+    assert not r["equivalentes"] and "fase" in r["contraejemplo"]["tipo"]
+
+F4 = """OPENQASM 3.0;
+include "stdgates.inc";
+bit[2] meas;
+rz(pi/2) $0;
+sx $0;
+rz(pi/2) $0;
+rz(pi/2) $1;
+sx $1;
+rz(pi/2) $1;
+cz $0, $1;
+rz(pi/2) $1;
+sx $1;
+rz(pi/2) $1;
+barrier $0, $1;
+meas[0] = measure $0;
+meas[1] = measure $1;
+"""
+
+def test_ibm_transpiled_bell_real_hardware():
+    # Circuito real transpilado por IBM para ibm_kingston (F4, 6-dic-2026)
+    r = verify_equivalence(F4, q(2, "h q[0];\ncx q[0],q[1];"))
+    assert r["equivalentes"] and not r["iguales_exactos"]
