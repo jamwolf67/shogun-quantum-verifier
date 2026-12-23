@@ -155,3 +155,39 @@ def test_custom_gate_accepted_by_real_matrix():
 def test_phase_counterexample_p_theta_vs_minus_theta():
     r = verify_equivalence(q(1, "p(0.7) q[0];"), q(1, "p(-0.7) q[0];"))
     assert not r["equivalentes"] and "fase" in r["contraejemplo"]["tipo"]
+
+
+# ---- v0.4.0: lessons from QASMBench (public benchmark circuits) ----
+def _rz_circ(n, ang, h=False):
+    s = f'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[{n}];\n'
+    if h:
+        s += "".join(f"h q[{i}];\n" for i in range(n))
+    s += f"rz({ang!r}) q[0];\ncx q[0],q[1];\n"
+    return s
+
+def test_rounding_noise_exact_not_certified():
+    r = verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.3 + 2e-7))
+    assert r["equivalentes"] is True and r["certificado"] is False
+    assert "redondeo" in r["estado"]
+
+def test_real_small_difference_still_caught_exact():
+    r = verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.31))
+    assert r["equivalentes"] is False and r["certificado"] is True
+
+def test_rounding_noise_sampling_not_certified():
+    r = verify_equivalence(_rz_circ(12, 0.3, h=True), _rz_circ(12, 0.3 + 2e-7, h=True))
+    assert r["metodo"] == "muestreo" and r["equivalentes"] is True and r["certificado"] is False
+
+def test_real_difference_caught_sampling():
+    r = verify_equivalence(_rz_circ(12, 0.3, h=True), _rz_circ(12, 0.35, h=True))
+    assert r["equivalentes"] is False
+
+def test_reset_rejected():
+    s = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\nreset q[0];\ncx q[0],q[1];\n'
+    with pytest.raises(ValueError, match="no unitarias"):
+        verify_equivalence(s, s)
+
+def test_mid_circuit_measure_rejected():
+    s = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\ncreg c[2];\nh q[0];\nmeasure q[0] -> c[0];\ncx q[0],q[1];\n'
+    with pytest.raises(ValueError, match="no unitarias"):
+        verify_equivalence(s, s)

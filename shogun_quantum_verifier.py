@@ -14,6 +14,7 @@ from qiskit.quantum_info import Operator, Statevector, process_fidelity
 
 MAX_QUBITS = 10  # verificación exacta (matriz 2^n x 2^n): 10 cúbits ≈ 16 MB
 MAX_QUBITS_MUESTREO = 22  # verificación por estados aleatorios (vector 2^n): 22 cúbits ≈ 64 MB
+TOL_RUIDO = 1e-4  # por debajo: diferencia compatible con redondeo numérico (no se certifica, se informa)
 
 def cargar(texto, limite=None):
     limite = limite or MAX_QUBITS
@@ -23,6 +24,12 @@ def cargar(texto, limite=None):
     except Exception as e:
         raise ValueError(f"QASM no válido: {e}") from None
     qc = qc.remove_final_measurements(inplace=False)
+    no_unitarias = sorted({i.operation.name for i in qc.data
+                           if i.operation.name in ("measure", "reset") or getattr(i.operation, "condition", None) is not None
+                           or i.operation.name in ("if_else", "while_loop", "for_loop", "switch_case")})
+    if no_unitarias:
+        raise ValueError("el circuito contiene operaciones no unitarias (" + ", ".join(no_unitarias) +
+                         "): reinicios, medidas intermedias o condiciones. El verificador compara operaciones unitarias y no puede dar un resultado fiable")
     if qc.num_qubits > limite:
         raise ValueError(f"{qc.num_qubits} cúbits: el máximo es {limite}")
     return qc
@@ -56,6 +63,12 @@ def equivalencia(a, b, ignorar_fase_global=True, tol=1e-8):
     if igual_fase and not igual_estricto:
         r["fase_global_radianes"] = round(float(np.angle(fase)), 10)
     r["certificado"] = True
+    dev = float(np.abs(ua * (fase if ignorar_fase_global else 1) - ub).max())
+    r["desviacion_maxima"] = float(f"{dev:.3g}")
+    if not ok and dev <= TOL_RUIDO:
+        r.update(equivalentes=True, certificado=False,
+                 estado=f"iguales salvo una diferencia numérica de {dev:.1e} (compatible con redondeo; no es una prueba exacta)")
+        return r
     if not ok:
         if igual_fase and not ignorar_fase_global:
             r["contraejemplo"] = {"tipo": "difieren solo en la fase global (invisible en cualquier medición)",
@@ -118,26 +131,32 @@ def equivalencia_muestreo(a, b, muestras=8, semilla=631, tol=1e-7, ignorar_fase_
     if n != qb.num_qubits:
         return {"equivalentes": False, "metodo": "muestreo", "motivo": f"distinto número de cúbits ({n} frente a {qb.num_qubits})"}
     rng = np.random.default_rng(semilla)
-    fases = []
+    fases, dmax, ref = [], 0.0, None
     for k in range(muestras):
         prep = random_circuit(n, depth=3, seed=int(rng.integers(1 << 30)))
         prep = prep.remove_final_measurements(inplace=False)
         sa = Statevector(prep).evolve(qa).data
         sb = Statevector(prep).evolve(qb).data
         sol = np.vdot(sa, sb)
-        if abs(abs(sol) - 1) > tol:
+        if abs(abs(sol) - 1) > TOL_RUIDO:
             return {"equivalentes": False, "metodo": "muestreo", "certificado": True, "cubits": n, "muestras_usadas": k + 1,
                     "solapamiento": round(float(abs(sol)), 10),
                     "contraejemplo": {"tipo": "estado de entrada aleatorio", "semilla_preparacion": int(semilla), "indice_muestra": k}}
+        if ref is None:
+            ref = sol / abs(sol)
+        dmax = max(dmax, float(np.linalg.norm(sb - ref * sa)))
         fases.append(np.angle(sol))
-    if np.ptp(np.unwrap(fases)) > 1e-6:
+    if dmax > TOL_RUIDO:
         return {"equivalentes": False, "metodo": "muestreo", "cubits": n, "certificado": True,
-                "motivo": "la fase cambia según la entrada (fase relativa)"}
+                "desviacion_maxima": float(f"{dmax:.3g}"), "motivo": "la fase cambia según la entrada (fase relativa)"}
     if not ignorar_fase_global and abs(np.angle(np.exp(1j * fases[0]))) > 1e-6:
         return {"equivalentes": False, "metodo": "muestreo", "cubits": n, "certificado": True,
                 "contraejemplo": {"tipo": "difieren solo en la fase global", "fase_global_radianes": round(float(fases[0]), 8)}}
-    return {"equivalentes": True, "certificado": False, "estado": "sin diferencias detectadas (no es una prueba)",
-            "metodo": "muestreo", "cubits": n, "muestras": muestras,
+    estado = "sin diferencias detectadas (no es una prueba)"
+    if dmax > tol:
+        estado = f"sin diferencias salvo una numérica de {dmax:.1e}, compatible con redondeo (no es una prueba)"
+    return {"equivalentes": True, "certificado": False, "estado": estado,
+            "metodo": "muestreo", "cubits": n, "muestras": muestras, "desviacion_maxima": float(f"{dmax:.3g}"),
             "fase_global_radianes": round(float(fases[0]), 8),
             "nota": "Comprobación estadística con estados aleatorios, no prueba exacta."}
 
@@ -376,7 +395,7 @@ def verificar(a, b, ignorar_fase_global=True):
 
 
 # ---- English API ----
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 def verify_equivalence(circuit_a, circuit_b, ignore_global_phase=True):
     return verificar(circuit_a, circuit_b, ignore_global_phase)
