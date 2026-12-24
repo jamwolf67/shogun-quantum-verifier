@@ -253,3 +253,43 @@ def test_free_parameters_rejected():
 def test_verdict_field_present():
     r = verify_equivalence(_rz_circ(3, 0.3), _rz_circ(3, 0.3))
     assert r["veredicto"] == "equivalentes"
+
+
+# ---- v0.5.0: third-party circuits (PyZX benchmark files) ----
+def test_ccz_in_qasm2_accepted():
+    a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\nccz q[0],q[1],q[2];\n'
+    b = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\nh q[2];\nccx q[0],q[1],q[2];\nh q[2];\n'
+    assert verify_equivalence(a, b)["veredicto"] == "equivalentes"
+
+def _anc_pair(n, extra=""):
+    # a: CX 0->1 ; b: same plus a gate that only acts when the ancilla (last qubit) is |1>
+    head = f'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[{n}];\n'
+    a = head + "cx q[0],q[1];\n"
+    b = head + "cx q[0],q[1];\n" + f"cx q[{n-1}],q[0];\n" + extra
+    return a, b
+
+@pytest.mark.parametrize("n", [4, 25])
+def test_ancilla_at_zero_reversible_and_exact(n):
+    a, b = _anc_pair(n)
+    assert verify_equivalence(a, b)["veredicto"] == "distintos"
+    r = verify_equivalence(a, b, ancillas=[n - 1])
+    assert r["veredicto"] in ("equivalentes", "inconcluso") and r["equivalentes"] is True
+    assert r["ancillas_a_cero"] == [n - 1]
+    if n <= 20:
+        assert r["certificado"] is True
+
+def test_ancilla_at_zero_sampling():
+    n = 12
+    head = f'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[{n}];\n' + "".join(f"h q[{i}];\n" for i in range(n - 1))
+    a, b = head, head + f"cx q[{n-1}],q[0];\n"
+    assert verify_equivalence(a, b)["veredicto"] == "distintos"
+    assert verify_equivalence(a, b, ancillas=[n - 1])["equivalentes"] is True
+
+def test_ancilla_does_not_hide_real_difference():
+    a, b = _anc_pair(4, "x q[2];\n")
+    assert verify_equivalence(a, b, ancillas=[3])["veredicto"] == "distintos"
+
+def test_bad_ancillas():
+    a, b = _anc_pair(4)
+    with pytest.raises(ValueError):
+        verify_equivalence(a, b, ancillas=[9])

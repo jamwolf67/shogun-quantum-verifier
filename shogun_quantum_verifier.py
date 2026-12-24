@@ -18,11 +18,15 @@ UMBRAL_INCONCLUSO = 1e-4  # zona gris: diferencias entre tol y este umbral → v
 _ADVERTENCIA_GRIS = ("la diferencia es mayor que la tolerancia pero menor que el umbral: puede ser redondeo "
                      "o una diferencia real pequeña; el verificador no decide")
 
+from qiskit.circuit.library import CCZGate as _CCZ
+# qelib1 clásico + puertas que exportan otras herramientas sin declararlas (p. ej. PyZX escribe «ccz»)
+_INSTR_QASM2 = tuple(qasm2.LEGACY_CUSTOM_INSTRUCTIONS) + (qasm2.CustomInstruction("ccz", 0, 3, _CCZ, builtin=True),)
+
 def cargar(texto, limite=None):
     limite = limite or MAX_QUBITS
     t = texto.strip()
     try:
-        qc = qasm3.loads(t) if t.startswith("OPENQASM 3") else qasm2.loads(t, custom_instructions=qasm2.LEGACY_CUSTOM_INSTRUCTIONS)
+        qc = qasm3.loads(t) if t.startswith("OPENQASM 3") else qasm2.loads(t, custom_instructions=_INSTR_QASM2)
     except Exception as e:
         raise ValueError(f"QASM no válido: {e}") from None
     qc = qc.remove_final_measurements(inplace=False)
@@ -81,19 +85,36 @@ def recursos(texto):
 
 def _bits(i, n): return format(i, f"0{n}b")
 
-def equivalencia(a, b, ignorar_fase_global=True, tol=1e-8, umbral_inconcluso=UMBRAL_INCONCLUSO):
+def _validar_ancillas(ancillas, n):
+    an = tuple(sorted(set(int(x) for x in (ancillas or ()))))
+    if any(not 0 <= x < n for x in an):
+        raise ValueError(f"ancillas fuera de rango (el circuito tiene {n} cúbits)")
+    if len(an) >= n:
+        raise ValueError("al menos un cúbit debe ser de entrada libre")
+    return an
+
+def _nota_ancillas(r, an):
+    if an:
+        r["ancillas_a_cero"] = list(an)
+        r["nota_ancillas"] = "solo se comparan entradas con esos cúbits en |0>; con otras entradas los circuitos pueden diferir"
+    return r
+
+def equivalencia(a, b, ignorar_fase_global=True, tol=1e-8, umbral_inconcluso=UMBRAL_INCONCLUSO, ancillas=()):
     qa, qb = cargar(a), cargar(b)
     if qa.num_qubits != qb.num_qubits:
         return {"equivalentes": False, "motivo": f"distinto número de cúbits ({qa.num_qubits} frente a {qb.num_qubits})"}
-    ua, ub = Operator(qa).data, Operator(qb).data
+    UA, UB = Operator(qa).data, Operator(qb).data
     n = qa.num_qubits
+    an = _validar_ancillas(ancillas, n)
+    cols = [i for i in range(2 ** n) if not any((i >> q) & 1 for q in an)]
+    ua, ub = UA[:, cols], UB[:, cols]
     # fase relativa entre las dos matrices (si son iguales salvo fase)
     k = np.unravel_index(np.argmax(np.abs(ua)), ua.shape)
     fase = ub[k] / ua[k] if abs(ua[k]) > tol else 1
     fase = fase / abs(fase) if abs(fase) > tol else 1
     igual_estricto = np.allclose(ua, ub, rtol=0, atol=tol)
     igual_fase = np.allclose(ua * fase, ub, rtol=0, atol=tol)
-    fid = float(process_fidelity(Operator(qa), Operator(qb)))
+    fid = float(abs(np.vdot(ua, ub)) ** 2 / len(cols) ** 2)
     ok = igual_fase if ignorar_fase_global else igual_estricto
     r = {"equivalentes": bool(ok), "fidelidad_proceso": round(fid, 10), "cubits": n,
          "iguales_sin_fase_global": bool(igual_fase), "iguales_exactos": bool(igual_estricto)}
@@ -109,24 +130,24 @@ def equivalencia(a, b, ignorar_fase_global=True, tol=1e-8, umbral_inconcluso=UMB
             r["contraejemplo"] = {"tipo": "difieren solo en la fase global (invisible en cualquier medición)",
                                   "fase_global_radianes": round(float(np.angle(fase)), 10)}
             return r
-        for i in range(2 ** n):
+        for i in range(len(cols)):
             sa, sb = ua[:, i], ub[:, i]
             if not np.allclose(np.abs(sa), np.abs(sb), rtol=0, atol=1e-6):
-                r["contraejemplo"] = {"entrada": "|" + _bits(i, n) + ">", "tipo": "probabilidades distintas al medir",
+                r["contraejemplo"] = {"entrada": "|" + _bits(cols[i], n) + ">", "tipo": "probabilidades distintas al medir",
                                       "salida_a": _resumen(sa, n), "salida_b": _resumen(sb, n)}
                 break
         else:
             ref = None
-            for i in range(2 ** n):
+            for i in range(len(cols)):
                 k = int(np.argmax(np.abs(ua[:, i])))
                 rel = ub[k, i] / ua[k, i]
                 if ref is None:
                     ref, i0 = rel, i
                 elif abs(rel / abs(rel) - ref / abs(ref)) > 1e-6:
-                    v = np.zeros(2 ** n, dtype=complex); v[i0] = v[i] = 1 / np.sqrt(2)
-                    oa, ob = ua @ v, ub @ v
+                    v = np.zeros(2 ** n, dtype=complex); v[cols[i0]] = v[cols[i]] = 1 / np.sqrt(2)
+                    oa, ob = UA @ v, UB @ v
                     r["contraejemplo"] = {
-                        "entrada": f"(|{_bits(i0, n)}> + |{_bits(i, n)}>)/√2",
+                        "entrada": f"(|{_bits(cols[i0], n)}> + |{_bits(cols[i], n)}>)/√2",
                         "tipo": "difieren por fase relativa entre entradas",
                         "diferencia_fase_radianes": round(float(np.angle((rel / abs(rel)) / (ref / abs(ref)))), 8),
                         "salida_a": _resumen(oa, n), "salida_b": _resumen(ob, n)}
@@ -156,7 +177,7 @@ def verificar_optimizacion(original, optimizado):
             "mejora_pct": {c: mejora(c) for c in ("puertas", "puertas_2_cubits", "puertas_T", "profundidad")}}
 
 
-def equivalencia_muestreo(a, b, muestras=8, semilla=631, tol=1e-7, ignorar_fase_global=True, umbral_inconcluso=UMBRAL_INCONCLUSO):
+def equivalencia_muestreo(a, b, muestras=8, semilla=631, tol=1e-7, ignorar_fase_global=True, umbral_inconcluso=UMBRAL_INCONCLUSO, ancillas=()):
     """Para circuitos grandes (hasta 22 cúbits): aplica ambos circuitos a estados aleatorios
     (de Haar en cada cúbit, con entrelazado previo) y compara salidas salvo fase global.
     No es una prueba matemática: si dice 'distintos' es seguro (con contraejemplo);
@@ -166,11 +187,17 @@ def equivalencia_muestreo(a, b, muestras=8, semilla=631, tol=1e-7, ignorar_fase_
     n = qa.num_qubits
     if n != qb.num_qubits:
         return {"equivalentes": False, "metodo": "muestreo", "motivo": f"distinto número de cúbits ({n} frente a {qb.num_qubits})"}
+    an = _validar_ancillas(ancillas, n)
+    libres = [q for q in range(n) if q not in an]
     rng = np.random.default_rng(semilla)
     fases, dmax, kmax, ref = [], 0.0, 0, None
     for k in range(muestras):
-        prep = random_circuit(n, depth=3, seed=int(rng.integers(1 << 30)))
-        prep = prep.remove_final_measurements(inplace=False)
+        sub = random_circuit(len(libres), depth=3, seed=int(rng.integers(1 << 30))).remove_final_measurements(inplace=False)
+        prep = QuantumCircuit(n)
+        for q in libres:  # rotación aleatoria en TODOS los cúbits libres (random_circuit puede dejar alguno sin tocar)
+            th, ph, la = rng.uniform(0, 2 * np.pi, 3)
+            prep.u(float(np.arccos(1 - 2 * rng.uniform()) ), float(ph), float(la), q)
+        prep.compose(sub, qubits=libres, inplace=True)
         sa = Statevector(prep).evolve(qa).data
         sb = Statevector(prep).evolve(qb).data
         sol = np.vdot(sa, sb)
@@ -358,7 +385,7 @@ def _entradas_dirigidas(qc, n, rng, por_puerta=3):
     return np.concatenate(lotes) if lotes else np.zeros((0, n), dtype=np.uint8)
 
 
-def equivalencia_reversible(a, b, muestras=512, semilla=631, tol=1e-7, ignorar_fase_global=True, umbral_inconcluso=UMBRAL_INCONCLUSO):
+def equivalencia_reversible(a, b, muestras=512, semilla=631, tol=1e-7, ignorar_fase_global=True, umbral_inconcluso=UMBRAL_INCONCLUSO, ancillas=()):
     """Verificación para circuitos reversibles con fases (sumadores, aritmética, oráculos), hasta 2000 cúbits.
     - Hasta 20 cúbits: exhaustiva (todas las entradas) → prueba exacta, 'certificado': True.
     - Más de 20: entradas aleatorias + entradas dirigidas que activan cada puerta controlada de ambos
@@ -373,16 +400,25 @@ def equivalencia_reversible(a, b, muestras=512, semilla=631, tol=1e-7, ignorar_f
         raise ValueError("algún circuito usa puertas no reversibles (p. ej. H): usa verify_equivalence")
 
     def etiqueta(v): return "|" + "".join(str(int(x)) for x in v[::-1]) + ">"
-    exhaustivo = n <= MAX_QUBITS_EXHAUSTIVO
+    an = _validar_ancillas(ancillas, n)
+    libres = np.array([q for q in range(n) if q not in an])
+    m = len(libres)
+    exhaustivo = m <= MAX_QUBITS_EXHAUSTIVO
     if exhaustivo:
         bloques = []
-        for ini in range(0, 2 ** n, 1 << 16):
-            r = np.arange(ini, min(ini + (1 << 16), 2 ** n))
-            bloques.append(((r[:, None] >> np.arange(n)) & 1).astype(np.uint8))
+        for ini in range(0, 2 ** m, 1 << 16):
+            r = np.arange(ini, min(ini + (1 << 16), 2 ** m))
+            blk = np.zeros((len(r), n), dtype=np.uint8)
+            blk[:, libres] = ((r[:, None] >> np.arange(m)) & 1).astype(np.uint8)
+            bloques.append(blk)
     else:
         rng = np.random.default_rng(semilla)
         ale = rng.integers(0, 2, size=(muestras, n), dtype=np.uint8); ale[0] = 0; ale[1] = 1
         bloques = [ale, _entradas_dirigidas(qa, n, rng), _entradas_dirigidas(qb, n, rng)]
+        if len(an):
+            # las ancillas empiezan en |0>: se descartan entradas que no lo cumplan
+            bloques = [blk[(blk[:, list(an)] == 0).all(axis=1)] for blk in bloques]
+            bloques[0][:, list(an)] = 0
     total = 0; ref = None; malas = 0; primera = None; gris = 0.0
     for ent in bloques:
         if len(ent) == 0:
@@ -432,7 +468,7 @@ def equivalencia_reversible(a, b, muestras=512, semilla=631, tol=1e-7, ignorar_f
                     "Una diferencia encontrada es segura; su ausencia no demuestra la equivalencia."}
 
 
-def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL_INCONCLUSO):
+def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL_INCONCLUSO, ancillas=()):
     """Elige método: exacto hasta 10 cúbits; reversible (clásico+fases) hasta 2000 (prueba exacta hasta 20);
     muestreo hasta 22 para circuitos generales.
     Resultado: 'veredicto' ∈ {"equivalentes", "distintos", "inconcluso"}; solo los dos primeros están certificados.
@@ -442,7 +478,7 @@ def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL
     (muestreo) y radianes de fase (reversible)."""
     qa, qb = cargar(a, MAX_QUBITS_REVERSIBLE), cargar(b, MAX_QUBITS_REVERSIBLE)
     n = max(qa.num_qubits, qb.num_qubits)
-    kw = {"ignorar_fase_global": ignorar_fase_global, "umbral_inconcluso": umbral_inconcluso}
+    kw = {"ignorar_fase_global": ignorar_fase_global, "umbral_inconcluso": umbral_inconcluso, "ancillas": tuple(ancillas or ())}
     if tol is not None:
         kw["tol"] = tol
     if not 0 <= kw.get("tol", 0) <= umbral_inconcluso:
@@ -460,17 +496,17 @@ def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL
         raise
     except Exception as e:
         raise ValueError(f"circuito no soportado por el verificador ({type(e).__name__}: {e})") from None
-    return _veredicto(r)
+    return _veredicto(_nota_ancillas(r, _validar_ancillas(ancillas, n)))
 
 
 # ---- English API ----
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
-def verify_equivalence(circuit_a, circuit_b, ignore_global_phase=True, tol=None, inconclusive_threshold=UMBRAL_INCONCLUSO):
+def verify_equivalence(circuit_a, circuit_b, ignore_global_phase=True, tol=None, inconclusive_threshold=UMBRAL_INCONCLUSO, ancillas=()):
     """Returns a dict; read 'veredicto' ("equivalentes" | "distintos" | "inconcluso") and 'certificado'.
     'equivalentes' is True/False when certified, True when no difference was found without proof,
     and None in the numerical grey zone."""
-    return verificar(circuit_a, circuit_b, ignore_global_phase, tol, inconclusive_threshold)
+    return verificar(circuit_a, circuit_b, ignore_global_phase, tol, inconclusive_threshold, ancillas)
 
 def count_resources(circuit):
     return recursos(circuit)

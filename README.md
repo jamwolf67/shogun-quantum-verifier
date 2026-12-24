@@ -4,7 +4,7 @@
 
 When an AI (or a person) generates or "optimizes" a quantum circuit, someone else should check that it still does the same thing. This tool answers one question — *do these two circuits implement the same operation?* — and, when they don't, it shows **where** they differ.
 
-> Status: **prototype v0.4.1** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
+> Status: **prototype v0.5.0** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
 
 ## What it does
 
@@ -30,7 +30,7 @@ Performance example: a 1,002-qubit ripple-carry adder (3,001 gates) is checked i
 
 **Independent audit.** Version 0.3.0 was audited by a second AI (GPT), which found two real bugs: the strict global-phase option was ignored above 10 qubits, and random sampling could approve two different reversible circuits that differ only on rare inputs (17-qubit adversarial case). Both are fixed in 0.3.1 and kept as permanent tests.
 
-## Public benchmark (QASMBench, v0.4.1)
+## Public benchmark (QASMBench, v0.4.1; same figures re-run with v0.5.0)
 
 Every circuit of the public [QASMBench](https://github.com/pnnl/QASMBench) suite (132 files, commit `357b942`) was optimized with Qiskit 2.6.3 (`optimization_level=3`, seed 1) and compared with the original. Then one two-qubit unitary gate (never a barrier or delay; seed 7) was removed from the optimized copy and compared again. Script and full results: `benchmark_qasmbench.py`, `benchmark_qasmbench_results.json`.
 
@@ -39,6 +39,12 @@ Every circuit of the public [QASMBench](https://github.com/pnnl/QASMBench) suite
 - Not evaluated (79): 48 out of scope (more than 22 qubits and not reversible), 19 rejected as non-unitary, 9 whose QASM does not parse, 3 timed out (120 s).
 
 The benchmark found **three flaws in 0.3.1**: numerical differences (2e-7 in `hhl_n7`, about 6e-5 in output distance for `qft_n18`) were certified as *different*, and a circuit with 65 resets (`square_root_n18`) received a verdict. 0.4.0 fixed them; an independent audit (GPT) then found that 0.4.0 labelled the grey zone as "compatible with rounding" (an intentional `rz(1e-5)` was called equal) and over-counted mutations (52/52). 0.4.1 makes the grey zone **inconclusive**, adds the three-valued verdict, and corrects the count. 42 tests.
+
+## Changes in v0.5.0 (from testing third-party circuits)
+
+- OpenQASM 2 files written by other tools may use `ccz` without declaring it: now accepted.
+- Real circuits use **ancillas that start in |0⟩**: new option `verify_equivalence(a, b, ancillas=[...])`, in all three methods; only inputs with those qubits at 0 are compared, and the result says so.
+- **Fixed flaw**: the sampling method's random preparation could leave a qubit untouched, missing differences that need that qubit active. Every free qubit now gets a random rotation. The QASMBench re-run gave identical verdicts. 48 tests.
 
 ## Real-world check
 
