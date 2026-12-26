@@ -4,7 +4,7 @@
 
 When an AI (or a person) generates or "optimizes" a quantum circuit, someone else should check that it still does the same thing. This tool answers one question — *do these two circuits implement the same operation?* — and, when they don't, it shows **where** they differ.
 
-> Status: **prototype v0.6.0** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
+> Status: **prototype v0.6.1** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
 
 ## What it does
 
@@ -40,14 +40,16 @@ Every circuit of the public [QASMBench](https://github.com/pnnl/QASMBench) suite
 
 The benchmark found **three flaws in 0.3.1**: numerical differences (2e-7 in `hhl_n7`, about 6e-5 in output distance for `qft_n18`) were certified as *different*, and a circuit with 65 resets (`square_root_n18`) received a verdict. 0.4.0 fixed them; an independent audit (GPT) then found that 0.4.0 labelled the grey zone as "compatible with rounding" (an intentional `rz(1e-5)` was called equal) and over-counted mutations (52/52). 0.4.1 makes the grey zone **inconclusive**, adds the three-valued verdict, and corrects the count. 42 tests.
 
-## Optional second opinion (v0.6.0)
+## Optional second opinion (v0.6.0, hardened in 0.6.1)
 
 `verify_equivalence(a, b, second_opinion=True)` also runs [MQT QCEC](https://github.com/munich-quantum-toolkit/qcec) (TU Munich, MIT licence; `pip install "shogun-quantum-verifier[qcec]"`) and adds:
 
 - `segunda_opinion`: QCEC's **native** verdict, unchanged (`equivalent`, `equivalent_up_to_global_phase`, `probably_equivalent`, `not_equivalent`, `no_information`, `timeout`…), its version, time and timeout, and the ancillas used.
 - `contraste`: `coinciden` (both tools agree), `desacuerdo` (they contradict each other: look closely) or `sin_contraste` (one of them did not decide). A `probably_equivalent` is never turned into a proof, and our own `veredicto` is never changed by QCEC.
+- QCEC runs with its default configuration and its own numerical tolerance; its `equivalent` ignores global phase (checked: I vs I·e^{0.5i}). So with `ignore_global_phase=False` only its `not_equivalent` counts as a contrast. `equivalent_up_to_phase`, `probably_*`, `timeout` and unknown verdicts give `sin_contraste`. Its timeout is cooperative, not a hard stop.
+- If QCEC fails, our result is kept and the error is reported in `segunda_opinion`. The checkers QCEC actually used and their times are recorded.
 
-Our verifier stays independent: QCEC is optional and only reported next to our result. 51 tests (QCEC tests are skipped if it is not installed).
+Our verifier stays independent: QCEC is optional and only reported next to our result. 72 tests (QCEC tests are skipped if it is not installed).
 
 ## Changes in v0.5.0 (from testing third-party circuits)
 

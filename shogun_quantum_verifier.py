@@ -498,9 +498,13 @@ def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL
         raise ValueError(f"circuito no soportado por el verificador ({type(e).__name__}: {e})") from None
     r = _veredicto(_nota_ancillas(r, _validar_ancillas(ancillas, n)))
     if segunda_opinion:
-        q = segunda_opinion_qcec(a, b, ancillas=ancillas)
+        r["contraste"] = "sin_contraste"
+        try:
+            q = segunda_opinion_qcec(a, b, ancillas=ancillas)
+        except Exception as e:  # la segunda opinión nunca invalida nuestro resultado
+            q = {"disponible": True, "herramienta": "mqt.qcec", "error": f"{type(e).__name__}: {str(e)[:200]}"}
         r["segunda_opinion"] = q
-        if q.get("disponible") and "veredicto_nativo" in q:
+        if q.get("disponible") and "veredicto_nativo" in q and "error" not in q:
             r["contraste"] = _coincidencia(r, q, ignorar_fase_global)
     return r
 
@@ -532,23 +536,36 @@ def segunda_opinion_qcec(a, b, ancillas=(), timeout=60):
     import time as _t
     t0 = _t.time()
     res = qcec.verify(_con_ancillas(qa), _con_ancillas(qb), timeout=timeout)
+    try:
+        det = res.json(); comprobadores = [{k: c.get(k) for k in ("checker", "equivalence", "runtime")} for c in det.get("checkers", [])]
+    except Exception:
+        comprobadores = None
     return {"disponible": True, "herramienta": "mqt.qcec", "version": _md.version("mqt.qcec"),
             "veredicto_nativo": str(res.equivalence).split(".")[-1], "segundos": round(_t.time() - t0, 3),
-            "timeout_s": timeout, "ancillas_a_cero": list(an)}
+            "timeout_s": timeout, "timeout_tipo": "cooperativo (no corta en seco)",
+            "comprobadores": comprobadores, "ancillas_a_cero": list(an),
+            "nota": "configuración por defecto de QCEC, con su propia tolerancia numérica; su «equivalent» ignora la fase global"}
 
 def _coincidencia(r, q, ignorar_fase_global):
+    """Tabla conservadora. QCEC 3.x ignora la fase global en su «equivalent» (comprobado: I frente a
+    I·e^{0.5i} da «equivalent») y usa su propia tolerancia numérica; por eso en modo estricto solo
+    «not_equivalent» sirve de contraste. Cualquier veredicto no reconocido → sin_contraste."""
     v = q.get("veredicto_nativo")
-    iguales = {"equivalent"} | ({"equivalent_up_to_global_phase"} if ignorar_fase_global else set())
-    if r["veredicto"] == "equivalentes":
-        return "coinciden" if v in iguales else ("desacuerdo" if v in ("not_equivalent", "equivalent_up_to_global_phase", "equivalent_up_to_phase") else "sin_contraste")
-    if r["veredicto"] == "distintos":
-        return "coinciden" if v in ("not_equivalent", "equivalent_up_to_global_phase", "equivalent_up_to_phase") and v not in iguales \
-            else ("desacuerdo" if v in iguales else "sin_contraste")
+    nuestro = r.get("veredicto")
+    if v not in ("equivalent", "equivalent_up_to_global_phase", "not_equivalent"):
+        return "sin_contraste"          # probably_*, up_to_phase, no_information, timeout, desconocido
+    if not ignorar_fase_global:
+        if v == "not_equivalent":
+            return "coinciden" if nuestro == "distintos" else ("desacuerdo" if nuestro == "equivalentes" else "sin_contraste")
+        return "sin_contraste"          # QCEC no distingue la fase global
+    if nuestro == "equivalentes":
+        return "coinciden" if v != "not_equivalent" else "desacuerdo"
+    if nuestro == "distintos":
+        return "coinciden" if v == "not_equivalent" else "desacuerdo"
     return "sin_contraste"
 
-
 # ---- English API ----
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 def verify_equivalence(circuit_a, circuit_b, ignore_global_phase=True, tol=None, inconclusive_threshold=UMBRAL_INCONCLUSO, ancillas=(), second_opinion=False):
     """Returns a dict; read 'veredicto' ("equivalentes" | "distintos" | "inconcluso") and 'certificado'.

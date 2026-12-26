@@ -325,3 +325,69 @@ def test_second_opinion_agrees_distinct_with_ancillas():
 def test_second_opinion_off_by_default():
     a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\n'
     assert "segunda_opinion" not in verify_equivalence(a, a)
+
+
+# ---- v0.6.1: GPT audit of 0.6.0 ----
+import shogun_quantum_verifier as _SQV
+
+def _r(v): return {"veredicto": v}
+@pytest.mark.parametrize("nuestro,nativo,fase_ign,esperado", [
+    ("equivalentes", "equivalent", True, "coinciden"),
+    ("equivalentes", "equivalent_up_to_global_phase", True, "coinciden"),
+    ("equivalentes", "not_equivalent", True, "desacuerdo"),
+    ("distintos", "not_equivalent", True, "coinciden"),
+    ("distintos", "equivalent", True, "desacuerdo"),
+    ("equivalentes", "probably_equivalent", True, "sin_contraste"),
+    ("distintos", "probably_not_equivalent", True, "sin_contraste"),
+    ("distintos", "equivalent_up_to_phase", True, "sin_contraste"),
+    ("equivalentes", "timeout", True, "sin_contraste"),
+    ("equivalentes", "no_information", True, "sin_contraste"),
+    ("equivalentes", "algo_nuevo", True, "sin_contraste"),
+    ("inconcluso", "equivalent", True, "sin_contraste"),
+    # strict global phase: QCEC ignores global phase, only not_equivalent counts
+    ("equivalentes", "equivalent", False, "sin_contraste"),
+    ("distintos", "equivalent", False, "sin_contraste"),
+    ("distintos", "not_equivalent", False, "coinciden"),
+    ("equivalentes", "not_equivalent", False, "desacuerdo"),
+])
+def test_contrast_table(nuestro, nativo, fase_ign, esperado):
+    assert _SQV._coincidencia(_r(nuestro), {"veredicto_nativo": nativo}, fase_ign) == esperado
+
+def test_second_opinion_error_keeps_our_result(monkeypatch):
+    def boom(*a, **k): raise RuntimeError("fallo simulado")
+    monkeypatch.setattr(_SQV, "segunda_opinion_qcec", boom)
+    a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\n'
+    r = verify_equivalence(a, a, second_opinion=True)
+    assert r["veredicto"] == "equivalentes" and r["contraste"] == "sin_contraste"
+    assert "fallo simulado" in r["segunda_opinion"]["error"]
+
+def test_second_opinion_not_installed(monkeypatch):
+    monkeypatch.setattr(_SQV, "segunda_opinion_qcec", lambda *a, **k: {"disponible": False, "motivo": "no instalado"})
+    a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\n'
+    r = verify_equivalence(a, a, second_opinion=True)
+    assert r["contraste"] == "sin_contraste" and r["segunda_opinion"]["disponible"] is False
+
+def test_import_error_path(monkeypatch):
+    import builtins
+    real = builtins.__import__
+    def fake(name, *a, **k):
+        if name.startswith("mqt"): raise ImportError("no mqt")
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", fake)
+    a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\n'
+    assert _SQV.segunda_opinion_qcec(a, a)["disponible"] is False
+
+@pytest.mark.skipif(not _HAS_QCEC, reason="mqt.qcec not installed")
+def test_qcec_ignores_global_phase_strict_not_certified():
+    a = 'OPENQASM 3.0;\ninclude "stdgates.inc";\nqubit[2] q;\nh q[0];\n'
+    b = a + 'gphase(0.5);\n'
+    r = verify_equivalence(a, b, ignore_global_phase=False, second_opinion=True)
+    assert r["veredicto"] == "distintos" and r["contraste"] == "sin_contraste"
+    r2 = verify_equivalence(a, b, second_opinion=True)
+    assert r2["veredicto"] == "equivalentes" and r2["contraste"] == "coinciden"
+
+@pytest.mark.skipif(not _HAS_QCEC, reason="mqt.qcec not installed")
+def test_qcec_no_comparado_different_sizes():
+    a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\n'
+    b = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\nh q[0];\n'
+    assert _SQV.segunda_opinion_qcec(a, b)["veredicto_nativo"] == "no_comparado"
