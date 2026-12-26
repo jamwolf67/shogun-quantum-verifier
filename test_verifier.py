@@ -293,3 +293,35 @@ def test_bad_ancillas():
     a, b = _anc_pair(4)
     with pytest.raises(ValueError):
         verify_equivalence(a, b, ancillas=[9])
+
+
+# ---- v0.6.0: optional second opinion (MQT QCEC) ----
+
+try:
+    import mqt.qcec  # noqa: F401
+    _HAS_QCEC = True
+except ImportError:
+    _HAS_QCEC = False
+
+@pytest.mark.skipif(not _HAS_QCEC, reason="mqt.qcec not installed")
+def test_second_opinion_agrees_equal():
+    a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\nccz q[0],q[1],q[2];\n'
+    b = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\nh q[2];\nccx q[0],q[1],q[2];\nh q[2];\n'
+    r = verify_equivalence(a, b, second_opinion=True)
+    assert r["veredicto"] == "equivalentes" and r["contraste"] == "coinciden"
+    assert r["segunda_opinion"]["herramienta"] == "mqt.qcec" and "version" in r["segunda_opinion"]
+
+@pytest.mark.skipif(not _HAS_QCEC, reason="mqt.qcec not installed")
+def test_second_opinion_agrees_distinct_with_ancillas():
+    head = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[4];\n'
+    a = head + "cx q[0],q[1];\n"
+    b = head + "cx q[0],q[1];\ncx q[1],q[2];\n"
+    r = verify_equivalence(a, b, ancillas=[3], second_opinion=True)
+    assert r["veredicto"] == "distintos" and r["contraste"] == "coinciden"
+    a2, b2 = head + "cx q[0],q[1];\n", head + "cx q[0],q[1];\ncx q[3],q[0];\n"
+    r2 = verify_equivalence(a2, b2, ancillas=[3], second_opinion=True)
+    assert r2["veredicto"] == "equivalentes" and r2["contraste"] == "coinciden"
+
+def test_second_opinion_off_by_default():
+    a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\n'
+    assert "segunda_opinion" not in verify_equivalence(a, a)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shogun-quantum-verifier"
-version = "0.5.0"
+version = "0.6.0"
 description = "Independent equivalence checker for quantum circuits (OpenQASM 2/3), with counterexamples and an MCP server for AI agents. Built on Qiskit."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -17,6 +17,7 @@ classifiers = ["License :: OSI Approved :: Apache Software License", "Programmin
 [project.optional-dependencies]
 mcp = ["mcp>=2"]
 test = ["pytest"]
+qcec = ["mqt.qcec>=3"]
 
 [project.scripts]
 shogun-quantum-verifier-mcp = "shogun_quantum_verifier_mcp:main"
