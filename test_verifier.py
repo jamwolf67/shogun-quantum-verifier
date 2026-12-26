@@ -391,3 +391,139 @@ def test_qcec_no_comparado_different_sizes():
     a = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\n'
     b = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[3];\nh q[0];\n'
     assert _SQV.segunda_opinion_qcec(a, b)["veredicto_nativo"] == "no_comparado"
+
+
+# ---- v0.7.0: qubit layout of compiled circuits (entrada / salida maps) ----
+from qiskit import QuantumCircuit as _QC, transpile as _transpile
+from qiskit.transpiler import CouplingMap as _CM
+from shogun_quantum_verifier import aplicar_disposicion
+
+def _logical(n=5, seed=3):
+    import random
+    rnd = random.Random(seed); qc = _QC(n)
+    for _ in range(40):
+        g = rnd.choice(["h", "t", "cx", "ccx", "s"])
+        qs = rnd.sample(range(n), {"cx": 2, "ccx": 3}.get(g, 1))
+        getattr(qc, g)(*qs)
+    return qc
+
+def _compiled(qc, seed=11):
+    n = qc.num_qubits
+    t = _transpile(qc, coupling_map=_CM.from_line(n), basis_gates=["cx", "h", "t", "tdg", "s", "sdg", "x", "rz", "sx", "swap"],
+                   optimization_level=1, seed_transpiler=seed, layout_method="sabre", routing_method="sabre")
+    lay = t.layout
+    entrada = lay.initial_index_layout(filter_ancillas=True)
+    salida = lay.final_index_layout(filter_ancillas=True)
+    return t, entrada, salida
+
+def test_layout_compiled_circuit():
+    a = _logical(); b, ent, sal = _compiled(a)
+    assert ent != sal or ent != list(range(5))       # the compiler really moved qubits
+    assert verify_equivalence(a, b)["veredicto"] == "distintos"
+    r = verify_equivalence(a, b, layout_b={"entrada": ent, "salida": sal})
+    assert r["veredicto"] == "equivalentes" and r["disposicion_b"]["entrada"] == ent
+
+def test_layout_wrong_direction_detected():
+    a = _logical(); b, ent, sal = _compiled(a)
+    inv = [ent.index(i) for i in range(len(ent))]
+    if inv != ent:  # non-involutive layout: using the inverse map must fail
+        assert verify_equivalence(a, b, layout_b={"entrada": inv, "salida": sal})["veredicto"] == "distintos"
+    assert verify_equivalence(a, b, layout_b={"entrada": ent, "salida": ent if ent != sal else list(reversed(sal))})["veredicto"] == "distintos"
+
+def test_layout_mutation_after_mapping():
+    a = _logical(); b, ent, sal = _compiled(a)
+    k = next(i for i, ins in enumerate(b.data) if ins.operation.name == "cx")
+    m = b.copy(); del m.data[k]
+    assert verify_equivalence(a, m, layout_b={"entrada": ent, "salida": sal})["veredicto"] == "distintos"
+
+def test_layout_three_cycle_and_distinct_maps():
+    a = _QC(3); a.h(0); a.cx(0, 1); a.t(2); a.ccx(0, 1, 2)
+    ent, sal = [1, 2, 0], [2, 0, 1]                 # 3-cycles, entrada != salida
+    # build physical b by hand: logical i lives on entrada[i]; at the end move it to salida[i]
+    b = _QC(3); b.h(ent[0]); b.cx(ent[0], ent[1]); b.t(ent[2]); b.ccx(ent[0], ent[1], ent[2])
+    cur = {ent[i]: i for i in range(3)}             # physical -> logical
+    import itertools
+    for _ in range(3):
+        for i in range(3):
+            p = [w for w, l in cur.items() if l == i][0]
+            if p != sal[i]:
+                b.swap(p, sal[i]); lp, lq = cur[p], cur[sal[i]]; cur[p], cur[sal[i]] = lq, lp
+    assert verify_equivalence(a, b, layout_b={"entrada": ent, "salida": sal})["veredicto"] == "equivalentes"
+    assert verify_equivalence(a, b, layout_b={"entrada": sal, "salida": ent})["veredicto"] == "distintos"
+
+def test_layout_preserves_global_phase_with_objects():
+    a = _QC(2); a.h(0); a.cx(0, 1)
+    b = _QC(2); b.h(1); b.cx(1, 0); b.global_phase = 0.7
+    lay = {"entrada": [1, 0], "salida": [1, 0]}
+    assert verify_equivalence(a, b, layout_b=lay)["veredicto"] == "equivalentes"
+    assert verify_equivalence(a, b, ignore_global_phase=False, layout_b=lay)["veredicto"] == "distintos"
+    b.global_phase = 0.0
+    assert verify_equivalence(a, b, ignore_global_phase=False, layout_b=lay)["veredicto"] == "equivalentes"
+
+def test_layout_reversible_large():
+    n = 25
+    a = _QC(n)
+    for i in range(n - 1): a.cx(i, i + 1)
+    a.ccx(0, 5, 9)
+    perm = list(range(1, n)) + [0]                  # rotation, non-involutive
+    b = _QC(n)
+    for i in range(n - 1): b.cx(perm[i], perm[i + 1])
+    b.ccx(perm[0], perm[5], perm[9])
+    r = verify_equivalence(a, b, layout_b={"entrada": perm, "salida": perm})
+    assert r["metodo"] == "reversible" and r["equivalentes"] is True
+
+def test_layout_bad_maps():
+    a = _QC(3); b = _QC(3)
+    with pytest.raises(ValueError):
+        verify_equivalence(a, b, layout_b={"entrada": [0, 0, 1], "salida": [0, 1, 2]})
+    with pytest.raises(ValueError):
+        verify_equivalence(a, b, layout_b={"entrada": [0, 1], "salida": [0, 1]})
+
+@pytest.mark.skipif(not _HAS_QCEC, reason="mqt.qcec not installed")
+def test_layout_with_second_opinion():
+    a = _logical(); b, ent, sal = _compiled(a)
+    r = verify_equivalence(a, b, layout_b={"entrada": ent, "salida": sal}, second_opinion=True)
+    assert r["veredicto"] == "equivalentes" and r["contraste"] == "coinciden"
+
+
+# ---- v0.7.0 audit: strict maps, both keys, same dimension ----
+import numpy as _np
+
+@pytest.mark.parametrize("bad", [[0.9, 1.1, 2.9], [False, True, 2], ["0", "1", "2"], [0.0, 1.0, 2.0], "012"])
+def test_layout_rejects_non_integers(bad):
+    a = _QC(3); b = _QC(3)
+    with pytest.raises(ValueError):
+        verify_equivalence(a, b, layout_b={"entrada": bad, "salida": [0, 1, 2]})
+
+def test_layout_accepts_numpy_integers_and_normalizes():
+    a = _QC(2); a.h(0); a.cx(0, 1)
+    b = _QC(2); b.h(1); b.cx(1, 0)
+    r = verify_equivalence(a, b, layout_b={"entrada": _np.array([1, 0]), "salida": [_np.int64(1), _np.int32(0)]})
+    assert r["veredicto"] == "equivalentes" and r["disposicion_b"] == {"entrada": [1, 0], "salida": [1, 0]}
+    assert all(type(x) is int for x in r["disposicion_b"]["entrada"] + r["disposicion_b"]["salida"])
+
+def test_layout_requires_both_keys():
+    # physical identity with real output SWAP: must not be certified equal to I by assuming salida = entrada
+    a = _QC(2)
+    b = _QC(2)
+    with pytest.raises(ValueError):
+        verify_equivalence(a, b, layout_b={"entrada": [0, 1]})
+    assert verify_equivalence(a, b, layout_b={"entrada": [0, 1], "salida": [1, 0]})["veredicto"] == "distintos"
+
+def test_layout_rejects_different_dimensions():
+    for n_b in (4, 12):  # exact branch and reversible branch (>10)
+        a = _QC(3); a.cx(0, 1)
+        b = _QC(n_b); b.cx(0, 1)
+        with pytest.raises(ValueError, match="mismos cúbits"):
+            verify_equivalence(a, b, layout_b={"entrada": [0, 1, 2], "salida": [0, 1, 2]})
+
+@pytest.mark.parametrize("bad", [{0: 2, 1: 0, 2: 1}, {2, 0, 1}, _np.array([[0, 1, 2]]), _np.array([0.0, 1.0, 2.0]), (x for x in [0, 1, 2])])
+def test_layout_rejects_unordered_or_ambiguous_containers(bad):
+    a = _QC(3); b = _QC(3)
+    with pytest.raises(ValueError):
+        verify_equivalence(a, b, layout_b={"entrada": bad, "salida": [0, 1, 2]})
+
+def test_layout_accepts_tuple():
+    a = _QC(2); a.h(0); a.cx(0, 1)
+    b = _QC(2); b.h(1); b.cx(1, 0)
+    assert verify_equivalence(a, b, layout_b={"entrada": (1, 0), "salida": (1, 0)})["veredicto"] == "equivalentes"

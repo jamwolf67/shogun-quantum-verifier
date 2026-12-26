@@ -4,7 +4,7 @@
 
 When an AI (or a person) generates or "optimizes" a quantum circuit, someone else should check that it still does the same thing. This tool answers one question — *do these two circuits implement the same operation?* — and, when they don't, it shows **where** they differ.
 
-> Status: **prototype v0.6.1** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
+> Status: **prototype v0.7.0** (December 2026). Small, tested, honest about its limits. Progress — including failures — is logged publicly: <https://shogun-quantum-ai.netlify.app/bitacora.html>
 
 ## What it does
 
@@ -39,6 +39,16 @@ Every circuit of the public [QASMBench](https://github.com/pnnl/QASMBench) suite
 - Not evaluated (79): 48 out of scope (more than 22 qubits and not reversible), 19 rejected as non-unitary, 9 whose QASM does not parse, 3 timed out (120 s).
 
 The benchmark found **three flaws in 0.3.1**: numerical differences (2e-7 in `hhl_n7`, about 6e-5 in output distance for `qft_n18`) were certified as *different*, and a circuit with 65 resets (`square_root_n18`) received a verdict. 0.4.0 fixed them; an independent audit (GPT) then found that 0.4.0 labelled the grey zone as "compatible with rounding" (an intentional `rz(1e-5)` was called equal) and over-counted mutations (52/52). 0.4.1 makes the grey zone **inconclusive**, adds the three-valued verdict, and corrects the count. 42 tests.
+
+## Compiled circuits: qubit layout (v0.7.0)
+
+A circuit compiled for a device moves logical qubits to other wires, and routing can leave them on different wires at the end. Give the maps explicitly:
+
+```python
+r = verify_equivalence(logical, compiled, layout_b={"entrada": [3, 2, 4, 1, 0], "salida": [4, 1, 0, 3, 2]})
+```
+
+`entrada[i]` is the wire of the compiled circuit that holds logical qubit *i* at the start, `salida[i]` the wire that holds it at the end. Both keys are required and both must be bijections given as integers (bool, float, text, dict and set are rejected; lists, tuples and 1-D NumPy integer arrays are accepted), of the same size as the circuit; with `layout_b` the two circuits must have the same number of qubits (extra device qubits have no defined meaning yet and are rejected as unsupported). The verifier compares `U_log = P_salida⁻¹ · U_compiled · P_entrada`; with Qiskit, `initial_index_layout(filter_ancillas=True)` and `final_index_layout(filter_ancillas=True)` of `circuit.layout` give these lists. Circuits can also be passed as Qiskit `QuantumCircuit` objects (for example loaded from QPY), which keeps the global phase that exported QASM text may lose. Tested with non-involutive layouts, different start and end maps, the inverse map used by mistake, mutations after mapping, a 25-qubit reversible case (no differences found, not a proof: above 20 qubits) and the QCEC second opinion. For now `layout_b` is available in the Python API only; the MCP server does not expose it yet. 94 tests.
 
 ## Optional second opinion (v0.6.0, hardened in 0.6.1)
 

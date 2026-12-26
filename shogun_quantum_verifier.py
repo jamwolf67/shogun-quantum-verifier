@@ -23,12 +23,17 @@ from qiskit.circuit.library import CCZGate as _CCZ
 _INSTR_QASM2 = tuple(qasm2.LEGACY_CUSTOM_INSTRUCTIONS) + (qasm2.CustomInstruction("ccz", 0, 3, _CCZ, builtin=True),)
 
 def cargar(texto, limite=None):
+    """Acepta texto OpenQASM 2/3 o un QuantumCircuit de Qiskit (por ejemplo leído de QPY).
+    Pasar el objeto conserva la fase global, que el texto QASM puede perder al exportar."""
     limite = limite or MAX_QUBITS
-    t = texto.strip()
-    try:
-        qc = qasm3.loads(t) if t.startswith("OPENQASM 3") else qasm2.loads(t, custom_instructions=_INSTR_QASM2)
-    except Exception as e:
-        raise ValueError(f"QASM no válido: {e}") from None
+    if isinstance(texto, QuantumCircuit):
+        qc = texto.copy()
+    else:
+        t = texto.strip()
+        try:
+            qc = qasm3.loads(t) if t.startswith("OPENQASM 3") else qasm2.loads(t, custom_instructions=_INSTR_QASM2)
+        except Exception as e:
+            raise ValueError(f"QASM no válido: {e}") from None
     qc = qc.remove_final_measurements(inplace=False)
     no_unitarias = sorted(_no_unitarias(qc))
     if no_unitarias:
@@ -468,7 +473,8 @@ def equivalencia_reversible(a, b, muestras=512, semilla=631, tol=1e-7, ignorar_f
                     "Una diferencia encontrada es segura; su ausencia no demuestra la equivalencia."}
 
 
-def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL_INCONCLUSO, ancillas=(), segunda_opinion=False):
+def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL_INCONCLUSO, ancillas=(), segunda_opinion=False,
+              disposicion_b=None):
     """Elige método: exacto hasta 10 cúbits; reversible (clásico+fases) hasta 2000 (prueba exacta hasta 20);
     muestreo hasta 22 para circuitos generales.
     Resultado: 'veredicto' ∈ {"equivalentes", "distintos", "inconcluso"}; solo los dos primeros están certificados.
@@ -476,6 +482,18 @@ def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL
     umbral_inconcluso: diferencias entre tol y este valor dan «inconcluso»; por encima, «distintos».
     Norma: máximo |elemento| de la diferencia de matrices (exacto), norma 2 de la diferencia de salidas
     (muestreo) y radianes de fase (reversible)."""
+    disp = None
+    if disposicion_b is not None:
+        if not isinstance(disposicion_b, dict) or "entrada" not in disposicion_b or "salida" not in disposicion_b:
+            raise ValueError("layout_b necesita las dos claves, «entrada» y «salida»; no se supone ninguna")
+        qa0, qb0 = cargar(a, MAX_QUBITS_REVERSIBLE), cargar(b, MAX_QUBITS_REVERSIBLE)
+        if qa0.num_qubits != qb0.num_qubits:
+            raise ValueError(f"no soportado: con layout_b los dos circuitos deben tener los mismos cúbits "
+                             f"({qa0.num_qubits} frente a {qb0.num_qubits}); los cúbits extra del compilado aún no tienen semántica definida")
+        n0 = qb0.num_qubits
+        disp = {"entrada": _validar_perm(disposicion_b["entrada"], n0, "entrada"),
+                "salida": _validar_perm(disposicion_b["salida"], n0, "salida")}
+        b = aplicar_disposicion(b, disp["entrada"], disp["salida"])
     qa, qb = cargar(a, MAX_QUBITS_REVERSIBLE), cargar(b, MAX_QUBITS_REVERSIBLE)
     n = max(qa.num_qubits, qb.num_qubits)
     kw = {"ignorar_fase_global": ignorar_fase_global, "umbral_inconcluso": umbral_inconcluso, "ancillas": tuple(ancillas or ())}
@@ -497,6 +515,8 @@ def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL
     except Exception as e:
         raise ValueError(f"circuito no soportado por el verificador ({type(e).__name__}: {e})") from None
     r = _veredicto(_nota_ancillas(r, _validar_ancillas(ancillas, n)))
+    if disp:
+        r["disposicion_b"] = disp
     if segunda_opinion:
         r["contraste"] = "sin_contraste"
         try:
@@ -507,6 +527,46 @@ def verificar(a, b, ignorar_fase_global=True, tol=None, umbral_inconcluso=UMBRAL
         if q.get("disponible") and "veredicto_nativo" in q and "error" not in q:
             r["contraste"] = _coincidencia(r, q, ignorar_fase_global)
     return r
+
+
+# ---- Disposición de cúbits (circuitos compilados para una máquina) ----
+def _validar_perm(perm, n, nombre):
+    """Solo enteros de verdad (int o enteros de NumPy); se rechazan bool, float y texto."""
+    if isinstance(perm, np.ndarray):
+        if perm.ndim != 1:
+            raise ValueError(f"{nombre} debe ser una lista de enteros de una dimensión")
+        perm = perm.tolist() if perm.dtype.kind in "iu" else list(perm)
+    elif not isinstance(perm, (list, tuple)):  # dict, set, str, generadores…: sin orden definido o ambiguos
+        raise ValueError(f"{nombre} debe ser una lista o tupla de enteros (se rechazan dict, set y texto)")
+    salida_norm = []
+    for x in perm:
+        if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)):
+            raise ValueError(f"{nombre}: {x!r} no es un entero (se rechazan bool, float y texto)")
+        salida_norm.append(int(x))
+    if len(salida_norm) != n or sorted(salida_norm) != list(range(n)):
+        raise ValueError(f"{nombre} debe ser una biyección de {n} cúbits (lista con 0..{n-1} sin repetir)")
+    return salida_norm
+
+def aplicar_disposicion(fisico, entrada, salida):
+    """Devuelve el circuito LÓGICO equivalente a un circuito físico compilado.
+    entrada[i] = cable físico donde está el cúbit lógico i al empezar; salida[i] = cable físico donde
+    está al terminar. Matemáticamente U_log = P_salida^-1 · U_fis · P_entrada. La fase global se conserva."""
+    qf = cargar(fisico, MAX_QUBITS_REVERSIBLE)
+    n = qf.num_qubits
+    entrada = _validar_perm(entrada, n, "entrada"); salida = _validar_perm(salida, n, "salida")
+    log_de_fis = {f: i for i, f in enumerate(entrada)}          # cable físico -> índice lógico de partida
+    ql = QuantumCircuit(n)
+    ql.compose(qf, qubits=[log_de_fis[f] for f in range(n)], inplace=True)   # compose suma la fase global de qf
+    # al final, el lógico i está en el cable renombrado log_de_fis[salida[i]]; se lleva al cable i con SWAP
+    actual = list(range(n))                                     # actual[w] = qué valor (por cable de origen) hay en w
+    origen = [log_de_fis[salida[i]] for i in range(n)]          # el lógico i está en el cable origen[i]
+    pos = {v: w for w, v in enumerate(actual)}
+    for i in range(n):
+        w = pos[origen[i]]
+        if w != i:
+            ql.swap(i, w)
+            vi, vw = actual[i], actual[w]; actual[i], actual[w] = vw, vi; pos[vw], pos[vi] = i, w
+    return ql
 
 
 # ---- Segunda opinión opcional: MQT QCEC (TU München) ----
@@ -565,13 +625,15 @@ def _coincidencia(r, q, ignorar_fase_global):
     return "sin_contraste"
 
 # ---- English API ----
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
-def verify_equivalence(circuit_a, circuit_b, ignore_global_phase=True, tol=None, inconclusive_threshold=UMBRAL_INCONCLUSO, ancillas=(), second_opinion=False):
+def verify_equivalence(circuit_a, circuit_b, ignore_global_phase=True, tol=None, inconclusive_threshold=UMBRAL_INCONCLUSO, ancillas=(), second_opinion=False,
+                       layout_b=None):
     """Returns a dict; read 'veredicto' ("equivalentes" | "distintos" | "inconcluso") and 'certificado'.
     'equivalentes' is True/False when certified, True when no difference was found without proof,
     and None in the numerical grey zone."""
-    return verificar(circuit_a, circuit_b, ignore_global_phase, tol, inconclusive_threshold, ancillas, second_opinion)
+    """layout_b: {"entrada": [...], "salida": [...]} for a compiled circuit B (see aplicar_disposicion)."""
+    return verificar(circuit_a, circuit_b, ignore_global_phase, tol, inconclusive_threshold, ancillas, second_opinion, layout_b)
 
 def count_resources(circuit):
     return recursos(circuit)
@@ -579,5 +641,5 @@ def count_resources(circuit):
 def verify_optimization(original, optimized):
     return verificar_optimizacion(original, optimized)
 
-__all__ = ["verify_equivalence", "count_resources", "verify_optimization",
+__all__ = ["aplicar_disposicion", "verify_equivalence", "count_resources", "verify_optimization",
            "equivalencia", "equivalencia_muestreo", "equivalencia_reversible", "verificar", "recursos", "verificar_optimizacion"]
